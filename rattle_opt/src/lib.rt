@@ -1,0 +1,95 @@
+// SPDX-License-Identifier: Apache-2.0
+#![targets("x86_64-linux")]
+#![total]
+
+//! C ABI bridge for proved `vksplat` baseline (`vksplat_base`) and
+//! optimized (`vksplat_opt`) KD-tree distance & partition kernels.
+
+#[unsafe(no_mangle)]
+pub extern "C" fn vksplat_rattle_dist3_batch_base(
+    px: &[f32],
+    py: &[f32],
+    pz: &[f32],
+    qx: f32,
+    qy: f32,
+    qz: f32,
+    out: &mut [f32],
+)
+    requires {
+        (length py.now ≡ length px.now)
+        × (length pz.now ≡ length px.now)
+        × (length out.old ≡ length px.now)
+    }
+    ensures { length out.new ≡ length px.now }
+{
+    vksplat_base::dist3_batch_base(px, py, pz, qx, qy, qz, out);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn vksplat_rattle_min_dist_base(
+    px: &[f32],
+    py: &[f32],
+    pz: &[f32],
+    qx: f32,
+    qy: f32,
+    qz: f32,
+) -> f32
+    requires {
+        (0 < length px.now)
+        × (length py.now ≡ length px.now)
+        × (length pz.now ≡ length px.now)
+    }
+{
+    vksplat_base::min_dist_base(px, py, pz, qx, qy, qz)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn vksplat_rattle_dist2_batch_opt(
+    px: &[f32],
+    py: &[f32],
+    pz: &[f32],
+    qx: f32,
+    qy: f32,
+    qz: f32,
+    out: &mut [f32],
+)
+    requires {
+        (length py.now ≡ length px.now)
+        × (length pz.now ≡ length px.now)
+        × (length out.old ≡ length px.now)
+    }
+    ensures { length out.new ≡ length px.now }
+{
+    vksplat_opt::dist2_3d_batch_opt(px, py, pz, qx, qy, qz, out);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn vksplat_rattle_min_dist_opt(
+    px: &[f32],
+    py: &[f32],
+    pz: &[f32],
+    qx: f32,
+    qy: f32,
+    qz: f32,
+) -> f32
+    requires {
+        (0 < length px.now)
+        × (length py.now ≡ length px.now)
+        × (length pz.now ≡ length px.now)
+    }
+{
+    vksplat_opt::min_dist_opt(px, py, pz, qx, qy, qz)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn vksplat_rattle_kd_select_nth_opt(
+    items: &mut [u64],
+    lo: usize,
+    hi: usize,
+    target: usize,
+)
+    requires { (lo ≤ target) × (target < hi) × (hi ≤ length items.old) }
+    ensures { length items.new ≡ length items.old }
+{
+    vksplat_opt::kd_select_nth_opt(items, lo, hi, target);
+}

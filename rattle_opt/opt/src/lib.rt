@@ -1,0 +1,267 @@
+// SPDX-License-Identifier: Apache-2.0
+#![targets("x86_64-linux")]
+#![total]
+
+//! Formally proved (`#![total]`, `proved = True`, 0 axioms, 0 `unsafe`) optimized kernels
+//! for `harry7557558/vksplat` (`vksplat/src/knn.cpp:7-67`):
+//! - AVX2 `f32x8` 3D squared Euclidean distance (`dist2_3d_f32x8`, `dist2_3d_batch_opt`)
+//! - Deferred-`sqrt` AVX2 min-distance scan (`min_dist_opt`), proved equivalent in value
+//!   to per-point `sqrt` (`min_dist_base`) via binary32 IEEE-754 `sqrt` monotonicity
+//! - In-place KD-tree Lomuto partition (`kd_partition_in_place`) and total quickselect
+//!   (`kd_select_nth_opt`) preserving exact permutation (`Perm`), frame, and split invariant
+//! - Flat preorder KD-tree child layout (`kd_preorder_split`)
+
+use core::simd::prelude::*;
+use dsp_core::{load_f32x8, sqrt32_total, store_f32x8};
+use vksplat_base::dist2_3d_f32_scalar;
+
+ghost { from native.List use get_or };
+ghost { from std.List use Perm };
+
+// ============================================================================
+// 1. Regime B: AVX2 `f32x8` 3D squared Euclidean distance (zero `sqrt`)
+// ============================================================================
+
+#[inline(always)]
+pub fn dist2_3d_f32x8(
+    px: f32x8, py: f32x8, pz: f32x8,
+    qx: f32x8, qy: f32x8, qz: f32x8,
+) -> f32x8
+    ensures {
+        (l : ℕ) → l < 8 →
+            specs.clane_f32 result l ≡ specs.dist2_3d_spec
+                (specs.lane_f32 px l) (specs.lane_f32 py l) (specs.lane_f32 pz l)
+                (specs.lane_f32 qx l) (specs.lane_f32 qy l) (specs.lane_f32 qz l)
+    }
+{
+    let dx = qx - px;
+    let dy = qy - py;
+    let dz = qz - pz;
+    let dx2 = dx * dx;
+    let dy2 = dy * dy;
+    let dz2 = dz * dz;
+    let sxy = dx2 + dy2;
+    sxy + dz2
+}
+
+#[inline(never)]
+pub fn dist2_3d_batch_opt(
+    px: &[f32], py: &[f32], pz: &[f32],
+    qx: f32, qy: f32, qz: f32,
+    out: &mut [f32],
+)
+    requires {
+        (length py.now ≡ length px.now)
+        × (length pz.now ≡ length px.now)
+        × (length out.old ≡ length px.now)
+    }
+    ensures len { length out.new ≡ length px.now }
+    ensures elems {
+        (k : ℕ) → k < length px.now →
+            specs.clane_f32 out.new k ≡ specs.dist2_3d_spec
+                (specs.lane_f32 px.now k) (specs.lane_f32 py.now k) (specs.lane_f32 pz.now k)
+                qx qy qz
+    }
+{
+    let n = px.len();
+    let vqx = f32x8::splat(qx);
+    let vqy = f32x8::splat(qy);
+    let vqz = f32x8::splat(qz);
+    let mut i: usize = 0;
+    'd2_main: while i + 8 <= n {
+        let res = dist2_3d_f32x8(
+            load_f32x8(px, i), load_f32x8(py, i), load_f32x8(pz, i),
+            vqx, vqy, vqz,
+        );
+        store_f32x8(out, i, res);
+        i += 8;
+    }
+    'd2_tail: while i < n {
+        out[i] = dist2_3d_f32_scalar(px[i], py[i], pz[i], qx, qy, qz);
+        i += 1;
+    }
+}
+
+// ============================================================================
+// 2. Regime B + C: Deferred-`sqrt` AVX2 min-distance scan (1 `sqrt` total)
+// ============================================================================
+
+#[inline(never)]
+pub fn min_dist_opt(
+    px: &[f32], py: &[f32], pz: &[f32],
+    qx: f32, qy: f32, qz: f32,
+) -> f32
+    requires {
+        (0 < length px.now)
+        × (length py.now ≡ length px.now)
+        × (length pz.now ≡ length px.now)
+    }
+    ensures {
+        specs.canonicalize result ≡ specs.sqrt32_spec (
+            specs.min_list
+                (specs.dist2_3d_spec (specs.lane_f32 px.now 0) (specs.lane_f32 py.now 0) (specs.lane_f32 pz.now 0) qx qy qz)
+                (specs.dist2_tail px.now py.now pz.now qx qy qz 1 (length px.now - 1))
+        )
+    }
+{
+    let n = px.len();
+    let vqx = f32x8::splat(qx);
+    let vqy = f32x8::splat(qy);
+    let vqz = f32x8::splat(qz);
+    let mut best_d2 = dist2_3d_f32_scalar(px[0], py[0], pz[0], qx, qy, qz);
+    let mut i: usize = 1;
+    'min_opt_main: while i + 8 <= n {
+        let vd2 = dist2_3d_f32x8(
+            load_f32x8(px, i), load_f32x8(py, i), load_f32x8(pz, i),
+            vqx, vqy, vqz,
+        );
+        let arr = vd2.to_array();
+        let mut j: usize = 0;
+        'min_opt_lane: while j < 8 {
+            let d2 = arr[j];
+            if d2 < best_d2 {
+                best_d2 = d2;
+            }
+            j += 1;
+        }
+        i += 8;
+    }
+    'min_opt_tail: while i < n {
+        let d2 = dist2_3d_f32_scalar(px[i], py[i], pz[i], qx, qy, qz);
+        if d2 < best_d2 {
+            best_d2 = d2;
+        }
+        i += 1;
+    }
+    sqrt32_total(best_d2)
+}
+
+// ============================================================================
+// 3. Regime A: In-place KD-tree partition, quickselect, and preorder layout
+// ============================================================================
+
+/// In-place Lomuto partition of `items[lo..hi]` around `pivot_pos` (upper 32 bits = key,
+/// lower 32 bits = original index). Zero heap allocations and zero vector copies.
+#[inline(never)]
+pub fn kd_partition_in_place(
+    items: &mut [u64],
+    lo: usize,
+    hi: usize,
+    pivot_pos: usize,
+) -> usize
+    requires { (lo ≤ pivot_pos) × (pivot_pos < hi) × (hi ≤ length items.old) }
+    ensures len { length items.new ≡ length items.old }
+    ensures perm { Perm items.old items.new }
+    ensures frame { specs.KdFrameUnchanged items.old items.new lo hi }
+    ensures subset { specs.KdRangeSubset items.old items.new lo hi }
+    ensures bounds { (lo ≤ result) × (result < hi) }
+    ensures part { specs.KdPartitioned items.new lo hi result }
+    ensures piv { specs.kd_key_u64 (get_or items.new result 0) ≡ specs.kd_key_u64 (get_or items.old pivot_pos 0) }
+{
+    let last = hi - 1;
+    let pivot_key = items[pivot_pos] >> 32;
+    items.swap(pivot_pos, last);
+
+    let mut store: usize = lo;
+    let mut j: usize = lo;
+    'kd_part: while j < last {
+        if (items[j] >> 32) < pivot_key {
+            items.swap(store, j);
+            store += 1;
+        }
+        j += 1;
+    }
+    items.swap(store, last);
+    store
+}
+
+/// Total in-place quickselect (`std::nth_element` core) on `items[lo..hi]` for `target`.
+/// Zero heap allocations; guarantees exact permutation, frame preservation, and median split.
+#[inline(never)]
+pub fn kd_select_nth_opt(
+    items: &mut [u64],
+    lo: usize,
+    hi: usize,
+    target: usize,
+)
+    requires { (lo ≤ target) × (target < hi) × (hi ≤ length items.old) }
+    ensures len { length items.new ≡ length items.old }
+    ensures perm { Perm items.old items.new }
+    ensures frame { specs.KdFrameUnchanged items.old items.new lo hi }
+    ensures part { specs.KdPartitioned items.new lo hi target }
+{
+    let mut cur_lo: usize = lo;
+    let mut cur_hi: usize = hi;
+    'kd_sel: while cur_lo + 1 < cur_hi {
+        let mid_piv = cur_lo + (cur_hi - cur_lo) / 2;
+        let split = kd_partition_in_place(items, cur_lo, cur_hi, mid_piv);
+        if split == target {
+            return;
+        } else if split < target {
+            cur_lo = split + 1;
+        } else {
+            cur_hi = split;
+        }
+    }
+}
+
+/// Flat preorder KD-tree child index calculation: returns
+/// `(left_node, left_count, right_node, right_count)` for a subtree of `count > 0` nodes
+/// rooted at `node_idx`.
+#[inline(always)]
+pub fn kd_preorder_split(node_idx: usize, count: usize) -> (usize, usize, usize, usize)
+    requires { (0 < count) × (node_idx + count ≤ 18446744073709551615) }
+    ensures {
+        let left_node = result.0 in
+        let left_cnt = result.1 in
+        let right_node = result.2 in
+        let right_cnt = result.3 in
+        (left_node ≡ node_idx + 1)
+        × (right_node ≡ left_node + left_cnt)
+        × (right_node + right_cnt ≡ node_idx + count)
+        × (1 + left_cnt + right_cnt ≡ count)
+        × (left_cnt ≤ count / 2)
+        × (right_cnt ≤ count / 2)
+    }
+{
+    let mid = count / 2;
+    let left_node = node_idx + 1;
+    let left_cnt = mid;
+    let right_node = left_node + left_cnt;
+    let right_cnt = count - 1 - mid;
+    (left_node, left_cnt, right_node, right_cnt)
+}
+
+#[test]
+fn test_vksplat_opt_smoke()
+    panics_only_if { ⊤ }
+{
+    let px = [10.0f32, 3.0, 1.0, 0.0, 5.0, 6.0, 7.0, 8.0, 9.0, 0.5];
+    let py = [0.0f32, 4.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    let pz = [0.0f32; 10];
+    let mut out = [0.0f32; 10];
+    dist2_3d_batch_opt(&px, &py, &pz, 0.0, 0.0, 0.0, &mut out);
+    assert_eq!(out[1], 25.0);
+    assert_eq!(out[9], 0.25);
+    assert_eq!(min_dist_opt(&px, &py, &pz, 0.0, 0.0, 0.0), 0.5);
+
+    // Quickselect on 7 packed (key << 32 | idx) entries
+    let mut items: [u64; 7] = [
+        (50u64 << 32) | 0,
+        (10u64 << 32) | 1,
+        (40u64 << 32) | 2,
+        (20u64 << 32) | 3,
+        (70u64 << 32) | 4,
+        (30u64 << 32) | 5,
+        (60u64 << 32) | 6,
+    ];
+    kd_select_nth_opt(&mut items, 0, 7, 3);
+    assert_eq!(items[3] >> 32, 40);
+    assert_eq!(items[3] & 0xFFFF_FFFF, 2);
+
+    let (ln, lc, rn, rc) = kd_preorder_split(0, 7);
+    assert_eq!(ln, 1);
+    assert_eq!(lc, 3);
+    assert_eq!(rn, 4);
+    assert_eq!(rc, 3);
+}

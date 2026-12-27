@@ -1,0 +1,137 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Specifications for harry7557558/vksplat (`vksplat/src/knn.cpp`) proved kernels.
+-- Re-exports shared primitives from `@rattle_dsp_proofs//dsp_core` without duplication.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+pub from Rattle.dsp_core.specs.Lanes use clane_f32, lane_f32, zero32
+from Rattle.dsp_core.specs.Lemmas.Canon use canon-idem, lt_canon_l, lt_canon_r
+pub from Rattle.dsp_core.specs.Lemmas.SqrtMono use fmin, min_list
+from RattleIeee.Arithmetic use add, mul, sqrt, sub
+from RattleIeee.Compare use lt
+pub from RattleIeee.Float use Float, binary32, canonicalize
+from native.List use get_or
+from reals.Rational.Rat use ℚ, ◌*◌ as ◌*ℚ◌, ◌+◌ as ◌+ℚ◌, ◌-◌ as ◌-ℚ◌
+from std.Bool use cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- 1. Regime B: Exact IEEE-754 binary32 3D squared distance matching `glm::dot(q - p, q - p)`
+--    (`func_geometric.inl`: `(dx * dx + dy * dy) + dz * dz` with `d = q - p`).
+abbrev pub dist2_3d_spec : Float → Float → Float → Float → Float → Float → Float
+dist2_3d_spec px py pz qx qy qz =
+    let dx = sub binary32 qx px in
+    let dy = sub binary32 qy py in
+    let dz = sub binary32 qz pz in
+    add binary32 (add binary32 (mul binary32 dx dx) (mul binary32 dy dy)) (mul binary32 dz dz)
+
+-- Exact IEEE-754 binary32 square root helper.
+abbrev pub sqrt32_spec : Float → Float
+sqrt32_spec x = sqrt binary32 x
+
+-- Exact IEEE-754 binary32 3D Euclidean distance matching `glm::distance(p, q)`.
+abbrev pub dist3_spec : Float → Float → Float → Float → Float → Float → Float
+dist3_spec px py pz qx qy qz =
+    sqrt32_spec (dist2_3d_spec px py pz qx qy qz)
+
+-- 2. Regime C: Exact rational 3D squared Euclidean distance over ℚ.
+abbrev pub dist2_3d_q : ℚ → ℚ → ℚ → ℚ → ℚ → ℚ → ℚ
+dist2_3d_q px py pz qx qy qz =
+    let dx = qx -ℚ px in
+    let dy = qy -ℚ py in
+    let dz = qz -ℚ pz in
+    (dx *ℚ dx +ℚ dy *ℚ dy) +ℚ dz *ℚ dz
+
+-- 3. Sequence of squared distances over `[start .. start + rem)` and binary32 min-of-sqrt reduction.
+abbrev pub dist2_tail :
+    List Float → List Float → List Float → Float → Float → Float → ℕ → ℕ → List Float
+dist2_tail _ _ _ _ _ _ _ zero = []
+dist2_tail px py pz qx qy qz start (suc rem) =
+    dist2_3d_spec (lane_f32 px start) (lane_f32 py start) (lane_f32 pz start) qx qy qz
+    ∷ dist2_tail px py pz qx qy qz (suc start) rem
+
+abbrev pub min_sqrt32_list : Float → List Float → Float
+min_sqrt32_list acc [] = acc
+min_sqrt32_list acc (x ∷ xs) = min_sqrt32_list (fmin acc (sqrt binary32 x)) xs
+
+-- Shared snoc and canonical `fmin` step lemmas for `vksplat_base` and `vksplat_opt`.
+pub dist2_tail_snoc :
+    (px py pz : List Float) (qx qy qz : Float) (start m : ℕ)
+    → dist2_tail px py pz qx qy qz start (suc m)
+      ≡ dist2_tail px py pz qx qy qz start m
+        ++ [ dist2_3d_spec (lane_f32 px (start + m)) (lane_f32 py (start + m)) (lane_f32 pz (start + m)) qx qy qz ]
+dist2_tail_snoc px py pz qx qy qz start zero =
+    let h0 : start + 0 ≡ start = omega in
+    ap (λ idx. [ dist2_3d_spec (lane_f32 px idx) (lane_f32 py idx) (lane_f32 pz idx) qx qy qz ]) (sym h0)
+dist2_tail_snoc px py pz qx qy qz start (suc m) =
+    let hstep : suc start + m ≡ start + suc m = omega in
+    let ih = dist2_tail_snoc px py pz qx qy qz (suc start) m in
+    ap (λ rest. dist2_3d_spec (lane_f32 px start) (lane_f32 py start) (lane_f32 pz start) qx qy qz ∷ rest)
+        (ih ∙ ap (λ idx. dist2_tail px py pz qx qy qz (suc start) m
+            ++ [ dist2_3d_spec (lane_f32 px idx) (lane_f32 py idx) (lane_f32 pz idx) qx qy qz ]) hstep)
+
+pub min_sqrt32_list_snoc :
+    (acc : Float) (xs : List Float) (x : Float)
+    → min_sqrt32_list acc (xs ++ [ x ]) ≡ fmin (min_sqrt32_list acc xs) (sqrt binary32 x)
+min_sqrt32_list_snoc acc [] x = refl
+min_sqrt32_list_snoc acc (y ∷ ys) x = min_sqrt32_list_snoc (fmin acc (sqrt binary32 y)) ys x
+
+pub min_list_snoc :
+    (acc : Float) (xs : List Float) (x : Float)
+    → min_list acc (xs ++ [ x ]) ≡ fmin (min_list acc xs) x
+min_list_snoc acc [] x = refl
+min_list_snoc acc (y ∷ ys) x = min_list_snoc (fmin acc y) ys x
+
+pub fmin_step_true :
+    (d best acc d_spec : Float)
+    → canonicalize best ≡ canonicalize acc
+    → canonicalize d ≡ d_spec
+    → lt d best ≡ true
+    → canonicalize d ≡ canonicalize (fmin acc d_spec)
+fmin_step_true d best acc d_spec hbest hd hlt =
+    let hcmp : lt d_spec acc ≡ true =
+        sym (lt_canon_r d_spec acc)
+        ∙ ap (lt d_spec) (sym hbest)
+        ∙ lt_canon_r d_spec best
+        ∙ ap (λ z. lt z best) (sym hd)
+        ∙ lt_canon_l d best
+        ∙ hlt in
+    let hsel : fmin acc d_spec ≡ d_spec =
+        ap (λ b. cond b d_spec acc) hcmp in
+    sym (canon-idem d) ∙ ap canonicalize hd ∙ ap canonicalize (sym hsel)
+
+pub fmin_step_false :
+    (d best acc d_spec : Float)
+    → canonicalize best ≡ canonicalize acc
+    → canonicalize d ≡ d_spec
+    → lt d best ≡ false
+    → canonicalize best ≡ canonicalize (fmin acc d_spec)
+fmin_step_false d best acc d_spec hbest hd hlt =
+    let hcmp : lt d_spec acc ≡ false =
+        sym (lt_canon_r d_spec acc)
+        ∙ ap (lt d_spec) (sym hbest)
+        ∙ lt_canon_r d_spec best
+        ∙ ap (λ z. lt z best) (sym hd)
+        ∙ lt_canon_l d best
+        ∙ hlt in
+    let hsel : fmin acc d_spec ≡ acc =
+        ap (λ b. cond b d_spec acc) hcmp in
+    hbest ∙ ap canonicalize (sym hsel)
+
+-- 4. Regime A: KD-tree packed `(key << 32) | orig_index` partitioning & preorder layout specs.
+abbrev pub kd_key_u64 : ℕ → ℕ
+kd_key_u64 x = x / 4294967296
+
+abbrev pub KdFrameUnchanged : List ℕ → List ℕ → ℕ → ℕ → Type 0
+KdFrameUnchanged old new lo hi =
+    (k : ℕ) → (k < lo) ⊎ (hi ≤ k) → get_or new k 0 ≡ get_or old k 0
+
+abbrev pub KdRangeSubset : List ℕ → List ℕ → ℕ → ℕ → Type 0
+KdRangeSubset old new lo hi =
+    (k : ℕ) → lo ≤ k → k < hi →
+        (j : ℕ) × (lo ≤ j) × (j < hi) × (get_or new k 0 ≡ get_or old j 0)
+
+abbrev pub KdPartitioned : List ℕ → ℕ → ℕ → ℕ → Type 0
+KdPartitioned xs lo hi mid =
+    ((k : ℕ) → lo ≤ k → k < mid → kd_key_u64 (get_or xs k 0) ≤ kd_key_u64 (get_or xs mid 0))
+    × ((k : ℕ) → mid < k → k < hi → kd_key_u64 (get_or xs mid 0) ≤ kd_key_u64 (get_or xs k 0))

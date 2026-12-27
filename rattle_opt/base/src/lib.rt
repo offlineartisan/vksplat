@@ -1,0 +1,115 @@
+// SPDX-License-Identifier: Apache-2.0
+#![targets("x86_64-linux")]
+#![total]
+
+//! Formally proved (`#![total]`, `proved = True`, 0 axioms, 0 `unsafe`) scalar base kernels
+//! modeling the hot CPU distance and KD-tree search paths of `harry7557558/vksplat`
+//! (`vksplat/src/knn.cpp:7-67`).
+
+use dsp_core::{add32, mul32, sqrt32_total, sub32};
+
+/// Scalar IEEE-754 binary32 3D squared distance matching `glm::dot(q - p, q - p)`.
+#[inline(always)]
+pub fn dist2_3d_f32_scalar(
+    px: f32, py: f32, pz: f32,
+    qx: f32, qy: f32, qz: f32,
+) -> f32
+    ensures { specs.canonicalize result ≡ specs.dist2_3d_spec px py pz qx qy qz }
+{
+    let dx = sub32(qx, px);
+    let dy = sub32(qy, py);
+    let dz = sub32(qz, pz);
+    let dx2 = mul32(dx, dx);
+    let dy2 = mul32(dy, dy);
+    let dz2 = mul32(dz, dz);
+    add32(add32(dx2, dy2), dz2)
+}
+
+/// Scalar IEEE-754 binary32 3D Euclidean distance matching `glm::distance(p, q)`.
+#[inline(always)]
+pub fn dist3_f32_scalar(
+    px: f32, py: f32, pz: f32,
+    qx: f32, qy: f32, qz: f32,
+) -> f32
+    ensures { specs.canonicalize result ≡ specs.dist3_spec px py pz qx qy qz }
+{
+    sqrt32_total(dist2_3d_f32_scalar(px, py, pz, qx, qy, qz))
+}
+
+/// Scalar batch Euclidean distance (models upstream per-node `glm::distance` calls).
+pub fn dist3_batch_base(
+    px: &[f32], py: &[f32], pz: &[f32],
+    qx: f32, qy: f32, qz: f32,
+    out: &mut [f32],
+)
+    requires {
+        (length py.now ≡ length px.now)
+        × (length pz.now ≡ length px.now)
+        × (length out.old ≡ length px.now)
+    }
+    ensures len { length out.new ≡ length px.now }
+    ensures elems {
+        (k : ℕ) → k < length px.now →
+            specs.clane_f32 out.new k ≡ specs.dist3_spec
+                (specs.lane_f32 px.now k) (specs.lane_f32 py.now k) (specs.lane_f32 pz.now k)
+                qx qy qz
+    }
+{
+    let n = px.len();
+    let mut i: usize = 0;
+    'd3_base: while i < n {
+        out[i] = dist3_f32_scalar(px[i], py[i], pz[i], qx, qy, qz);
+        i += 1;
+    }
+}
+
+/// Scalar min-distance scan calling `sqrt` on every point (models upstream `search_tree`).
+pub fn min_dist_base(
+    px: &[f32], py: &[f32], pz: &[f32],
+    qx: f32, qy: f32, qz: f32,
+) -> f32
+    requires {
+        (0 < length px.now)
+        × (length py.now ≡ length px.now)
+        × (length pz.now ≡ length px.now)
+    }
+    ensures {
+        specs.canonicalize result ≡ specs.canonicalize (
+            specs.min_sqrt32_list
+                (specs.dist3_spec (specs.lane_f32 px.now 0) (specs.lane_f32 py.now 0) (specs.lane_f32 pz.now 0) qx qy qz)
+                (specs.dist2_tail px.now py.now pz.now qx qy qz 1 (length px.now - 1))
+        )
+    }
+{
+    let n = px.len();
+    let mut best = dist3_f32_scalar(px[0], py[0], pz[0], qx, qy, qz);
+    let mut i: usize = 1;
+    'min_base: while i < n {
+        let d = dist3_f32_scalar(px[i], py[i], pz[i], qx, qy, qz);
+        if d < best {
+            best = d;
+        }
+        i += 1;
+    }
+    best
+}
+
+#[test]
+fn test_vksplat_base_smoke()
+    panics_only_if { ⊤ }
+{
+    // 3-4-0 triangle => distance 5.0, squared distance 25.0
+    assert_eq!(dist2_3d_f32_scalar(1.0, 2.0, 3.0, 4.0, 6.0, 3.0), 25.0);
+    assert_eq!(dist3_f32_scalar(1.0, 2.0, 3.0, 4.0, 6.0, 3.0), 5.0);
+
+    let px = [10.0f32, 3.0, 1.0, 0.0];
+    let py = [0.0f32, 4.0, 0.0, 2.0];
+    let pz = [0.0f32, 0.0, 0.0, 0.0];
+    let mut out = [0.0f32; 4];
+    dist3_batch_base(&px, &py, &pz, 0.0, 0.0, 0.0, &mut out);
+    assert_eq!(out[0], 10.0);
+    assert_eq!(out[1], 5.0);
+    assert_eq!(out[2], 1.0);
+    assert_eq!(out[3], 2.0);
+    assert_eq!(min_dist_base(&px, &py, &pz, 0.0, 0.0, 0.0), 1.0);
+}

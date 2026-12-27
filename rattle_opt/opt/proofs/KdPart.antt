@@ -1,0 +1,105 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- In-place swap and range-preservation lemmas for KD-tree partitioning & quickselect.
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Unsafe.Elements use swap_permutes
+from Rattle.vksplat_base.specs use KdFrameUnchanged, KdRangeSubset
+from native.List use elements, get_elem?, get_elem?-eq-get_or, get_or, length, length-set, set
+from std.List use List, Perm
+use std.List.Perm
+from std.Logic use inl, inr, ◌⊎◌, ◌≢◌
+from std.Option use some
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub swap_len : (xs : List ℕ) (a b x y : ℕ) → length (set (set xs a y) b x) ≡ length xs
+swap_len xs a b x y = length-set (set xs a y) b x ∙ length-set xs a y
+
+pub swap_read_a : (xs : List ℕ) (a b x y : ℕ)
+    → a < length xs → b < length xs
+    → get_elem? xs a ≡ some x
+    → get_elem? xs b ≡ some y
+    → get_or (set (set xs a y) b x) a 0 ≡ get_or xs b 0
+swap_read_a xs a b x y ha hb at_a at_b =
+    let hget_b : get_or xs b 0 ≡ y = grind_qf only (get_elem?-eq-get_or xs 0 hb, at_b) in
+    let hget_a : get_or xs a 0 ≡ x = grind_qf only (get_elem?-eq-get_or xs 0 ha, at_a) in
+    let eq_or_ne : (a ≡ b) ⊎ (a ≢ b) = omega in
+    elim eq_or_ne [
+      | inl eq_ab ↦
+          let hxy : x ≡ y = grind only (eq_ab, at_a, at_b) in
+          let hset : get_or (set (set xs a y) b x) a 0 ≡ x =
+            grind only (elements, length-set xs a y, eq_ab, ha, hb) in
+          hset ∙ hxy ∙ sym hget_b
+      | inr ne_ab ↦
+          let hset : get_or (set (set xs a y) b x) a 0 ≡ y =
+            grind only (elements, length-set xs a y, ne_ab, ha, hb) in
+          hset ∙ sym hget_b
+    ]
+
+pub swap_read_b : (xs : List ℕ) (a b x y : ℕ)
+    → a < length xs → b < length xs
+    → get_elem? xs a ≡ some x
+    → get_elem? xs b ≡ some y
+    → get_or (set (set xs a y) b x) b 0 ≡ get_or xs a 0
+swap_read_b xs a b x y ha hb at_a at_b =
+    let hget_a : get_or xs a 0 ≡ x = grind_qf only (get_elem?-eq-get_or xs 0 ha, at_a) in
+    let hset : get_or (set (set xs a y) b x) b 0 ≡ x =
+      grind only (elements, length-set xs a y, ha, hb) in
+    hset ∙ sym hget_a
+
+pub swap_read_other : (xs : List ℕ) (a b k x y : ℕ)
+    → k ≢ a → k ≢ b
+    → get_or (set (set xs a y) b x) k 0 ≡ get_or xs k 0
+swap_read_other xs a b k x y nka nkb =
+    grind only (elements, nka, nkb)
+
+pub swap_perm_fwd : (xs : List ℕ) (a b x y : ℕ)
+    → get_elem? xs a ≡ some x
+    → get_elem? xs b ≡ some y
+    → Perm xs (set (set xs a y) b x)
+swap_perm_fwd xs a b x y at_a at_b = Perm.symm (swap_permutes xs a b at_a at_b)
+
+pub frame_refl : (xs : List ℕ) (lo hi : ℕ) → KdFrameUnchanged xs xs lo hi
+frame_refl _ _ _ _ _ = refl
+
+pub subset_refl : (xs : List ℕ) (lo hi : ℕ) → KdRangeSubset xs xs lo hi
+subset_refl _ _ _ k hlo hhi = (k, hlo, hhi, refl)
+
+pub swap_frame : (orig xs : List ℕ) (lo hi a b x y : ℕ)
+    → lo ≤ a → a < hi → lo ≤ b → b < hi
+    → KdFrameUnchanged orig xs lo hi
+    → KdFrameUnchanged orig (set (set xs a y) b x) lo hi
+swap_frame orig xs lo hi a b x y hla ha hlb hb hf k hout =
+    let nka : k ≢ a = elim hout [ | inl h ↦ omega | inr h ↦ omega ] in
+    let nkb : k ≢ b = elim hout [ | inl h ↦ omega | inr h ↦ omega ] in
+    swap_read_other xs a b k x y nka nkb ∙ hf k hout
+
+pub swap_subset : (orig xs : List ℕ) (lo hi a b x y : ℕ)
+    → lo ≤ a → a < hi → lo ≤ b → b < hi
+    → a < length xs → b < length xs
+    → get_elem? xs a ≡ some x
+    → get_elem? xs b ≡ some y
+    → KdRangeSubset orig xs lo hi
+    → KdRangeSubset orig (set (set xs a y) b x) lo hi
+swap_subset orig xs lo hi a b x y hla ha hlb hb alen blen at_a at_b hsub k hlo hhi =
+    let ca : (k ≡ a) ⊎ (k ≢ a) = omega in
+    elim ca [
+      | inl eqa ↦
+          let (j, jl, jh, jeq) = hsub b hlb hb in
+          let hr : get_or (set (set xs a y) b x) k 0 ≡ get_or xs b 0 =
+            subst (λ idx. get_or (set (set xs a y) b x) idx 0 ≡ get_or xs b 0) (sym eqa)
+              (swap_read_a xs a b x y alen blen at_a at_b) in
+          (j, jl, jh, hr ∙ jeq)
+      | inr nea ↦
+          let cb : (k ≡ b) ⊎ (k ≢ b) = omega in
+          elim cb [
+            | inl eqb ↦
+                let (j, jl, jh, jeq) = hsub a hla ha in
+                let hr : get_or (set (set xs a y) b x) k 0 ≡ get_or xs a 0 =
+                  subst (λ idx. get_or (set (set xs a y) b x) idx 0 ≡ get_or xs a 0) (sym eqb)
+                    (swap_read_b xs a b x y alen blen at_a at_b) in
+                (j, jl, jh, hr ∙ jeq)
+            | inr neb ↦
+                let (j, jl, jh, jeq) = hsub k hlo hhi in
+                (j, jl, jh, swap_read_other xs a b k x y nea neb ∙ jeq)
+          ]
+    ]

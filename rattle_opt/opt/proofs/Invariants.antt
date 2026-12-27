@@ -1,0 +1,94 @@
+-- SPDX-License-Identifier: Apache-2.0
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.vksplat_opt.crate.given use
+    dist2_3d_batch_opt-given, kd_partition_in_place-given, kd_select_nth_opt-given,
+    min_dist_opt-given
+from Rattle.vksplat_opt.specs use
+    KdFrameUnchanged, KdRangeSubset, canonicalize, clane_f32, dist2_3d_spec, dist2_tail,
+    kd_key_u64, lane_f32, min_list
+from native.List use get_or, length
+from std.List use Perm
+from std.Path use ◌≡◌
+
+abbrev pub dist2_3d_batch_opt {𝓁} : dist2_3d_batch_opt-given {𝓁, _}
+dist2_3d_batch_opt = record {
+  d2_main = λ now.
+      (now.i ≤ now.n)
+      × (length now.out.old ≡ now.n)
+      × ((k : ℕ) → k < now.i →
+          clane_f32 now.out.old k ≡ dist2_3d_spec
+              (lane_f32 now.px.now k) (lane_f32 now.py.now k) (lane_f32 now.pz.now k)
+              now.qx now.qy now.qz);
+  d2_main-measure = λ now. now.n - now.i;
+  d2_tail = λ now.
+      (now.i ≤ now.n)
+      × (length now.out.old ≡ now.n)
+      × ((k : ℕ) → k < now.i →
+          clane_f32 now.out.old k ≡ dist2_3d_spec
+              (lane_f32 now.px.now k) (lane_f32 now.py.now k) (lane_f32 now.pz.now k)
+              now.qx now.qy now.qz);
+  d2_tail-measure = λ now. now.n - now.i;
+}
+
+abbrev pub min_dist_opt {𝓁} : min_dist_opt-given {𝓁, _}
+min_dist_opt = record {
+  min_opt_main = λ now.
+      (1 ≤ now.i)
+      × (now.i ≤ now.n)
+      × (canonicalize now.best_d2 ≡ canonicalize (
+          min_list
+              (dist2_3d_spec (lane_f32 now.px.now 0) (lane_f32 now.py.now 0) (lane_f32 now.pz.now 0) now.qx now.qy now.qz)
+              (dist2_tail now.px.now now.py.now now.pz.now now.qx now.qy now.qz 1 (now.i - 1))));
+  min_opt_main-measure = λ now. now.n - now.i;
+  min_opt_lane = λ now.
+      (now.j ≤ 8)
+      × (canonicalize now.best_d2 ≡ canonicalize (
+          min_list
+              (dist2_3d_spec (lane_f32 now.px.now 0) (lane_f32 now.py.now 0) (lane_f32 now.pz.now 0) now.qx now.qy now.qz)
+              (dist2_tail now.px.now now.py.now now.pz.now now.qx now.qy now.qz 1 ((now.i + now.j) - 1))));
+  min_opt_lane-measure = λ now. 8 - now.j;
+  min_opt_tail = λ now.
+      (1 ≤ now.i)
+      × (now.i ≤ now.n)
+      × (canonicalize now.best_d2 ≡ canonicalize (
+          min_list
+              (dist2_3d_spec (lane_f32 now.px.now 0) (lane_f32 now.py.now 0) (lane_f32 now.pz.now 0) now.qx now.qy now.qz)
+              (dist2_tail now.px.now now.py.now now.pz.now now.qx now.qy now.qz 1 (now.i - 1))));
+  min_opt_tail-measure = λ now. now.n - now.i;
+}
+
+abbrev pub kd_partition_in_place {𝓁} : kd_partition_in_place-given {𝓁, _}
+kd_partition_in_place = record {
+  kd_part = λ now.
+      (now.lo ≤ now.store)
+      × (now.store ≤ now.j)
+      × (now.j ≤ now.last)
+      × (length now.items.old ≡ length now.args.items.old)
+      × Perm now.args.items.old now.items.old
+      × KdFrameUnchanged now.args.items.old now.items.old now.lo now.hi
+      × KdRangeSubset now.args.items.old now.items.old now.lo now.hi
+      × (kd_key_u64 (get_or now.items.old now.last 0) ≡ now.pivot_key)
+      × ((k : ℕ) → now.lo ≤ k → k < now.store → kd_key_u64 (get_or now.items.old k 0) < now.pivot_key)
+      × ((k : ℕ) → now.store ≤ k → k < now.j → now.pivot_key ≤ kd_key_u64 (get_or now.items.old k 0));
+  kd_part-measure = λ now. now.last - now.j;
+}
+
+abbrev pub kd_select_nth_opt {𝓁} : kd_select_nth_opt-given {𝓁, _}
+kd_select_nth_opt = record {
+  kd_sel = λ now.
+      (now.lo ≤ now.cur_lo)
+      × (now.cur_lo ≤ now.target)
+      × (now.target < now.cur_hi)
+      × (now.cur_hi ≤ now.hi)
+      × (length now.items.old ≡ length now.args.items.old)
+      × Perm now.args.items.old now.items.old
+      × KdFrameUnchanged now.args.items.old now.items.old now.lo now.hi
+      × ((a b : ℕ) → now.lo ≤ a → a < now.cur_lo → now.cur_lo ≤ b → b < now.hi →
+            kd_key_u64 (get_or now.items.old a 0) ≤ kd_key_u64 (get_or now.items.old b 0))
+      × ((a b : ℕ) → now.lo ≤ a → a < now.cur_hi → now.cur_hi ≤ b → b < now.hi →
+            kd_key_u64 (get_or now.items.old a 0) ≤ kd_key_u64 (get_or now.items.old b 0));
+  kd_sel-measure = λ now. now.cur_hi - now.cur_lo;
+}

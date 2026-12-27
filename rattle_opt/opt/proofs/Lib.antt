@@ -1,0 +1,511 @@
+-- SPDX-License-Identifier: Apache-2.0
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub mod SqrtMono32
+pub mod KdPrune
+pub mod KdPart
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements
+from Rattle.dsp_core.specs.Lanes use clane_f32, lane_f32
+from Rattle.dsp_core.specs.Lemmas.Canon use canon
+from Rattle.dsp_core.specs.Lemmas.SimdLanes use
+    elem_lane_f32, simd_add_cc, simd_f32_op, simd_mul_cc, splat_lane_eq
+use Rattle.vksplat_opt.crate.needs
+from Rattle.vksplat_opt.crate.proofs.KdPart use
+    frame_refl, subset_refl, swap_frame, swap_len, swap_perm_fwd, swap_read_a, swap_read_b,
+    swap_read_other, swap_subset
+from Rattle.vksplat_opt.specs use
+    KdFrameUnchanged, KdPartitioned, KdRangeSubset, dist2_3d_spec, dist2_tail, dist2_tail_snoc,
+    fmin, fmin_step_false, fmin_step_true, kd_key_u64, min_list, min_list_snoc
+from RattleIeee.Arithmetic use sub
+from RattleIeee.Float use Float, binary32, canonicalize
+from native.List use elements, get_elem?-eq-get_or, get_or, length, length-set, set
+from std.List use List, Perm, [], ◌++◌, ◌∷◌
+use std.List.Perm
+from std.Logic use inl, inr, ◌⊎◌, ◌≢◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub ruleset default_tactic = (with_elements, auto, canon, elements, length-set)
+
+-- ============================================================================
+-- 1. AVX2 `f32x8` 3D squared distance
+-- ============================================================================
+
+pub dist2_3d_f32x8-returns {𝓁} : needs.dist2_3d_f32x8-returns-goal {𝓁}
+dist2_3d_f32x8-returns known l lt =
+    let hdx = simd_f32_op (sub binary32) known.args.qx known.args.px known.sub-dx.result l known.sub-dx.ensures.value omega omega in
+    let hdy = simd_f32_op (sub binary32) known.args.qy known.args.py known.sub-dy.result l known.sub-dy.ensures.value omega omega in
+    let hdz = simd_f32_op (sub binary32) known.args.qz known.args.pz known.sub-dz.result l known.sub-dz.ensures.value omega omega in
+    let hdx2 = simd_mul_cc known.sub-dx.result known.sub-dx.result known.mul-dx2.result l known.mul-dx2.ensures.value omega omega in
+    let hdy2 = simd_mul_cc known.sub-dy.result known.sub-dy.result known.mul-dy2.result l known.mul-dy2.ensures.value omega omega in
+    let hdz2 = simd_mul_cc known.sub-dz.result known.sub-dz.result known.mul-dz2.result l known.mul-dz2.ensures.value omega omega in
+    let hsxy = simd_add_cc known.mul-dx2.result known.mul-dy2.result known.add-sxy.result l known.add-sxy.ensures.value omega omega in
+    let hres = simd_add_cc known.add-sxy.result known.mul-dz2.result known.add.result l known.add.ensures.value omega omega in
+    grind_qf only (hdx, hdy, hdz, hdx2, hdy2, hdz2, hsxy, hres)
+
+pub dist2_3d_batch_opt-d2_main-preserved {𝓁} : needs.dist2_3d_batch_opt-d2_main-preserved-goal {𝓁}
+dist2_3d_batch_opt-d2_main-preserved known =
+    let i = known.d2_main.i in
+    let prev = known.d2_main.invariant.2 in
+    (omega, omega, λ k hlt.
+        let c : (k < i) ⊎ (i ≤ k) = omega in
+        elim c [
+          | inl lt_i ↦ ap canonicalize (known.store_f32x8.ensures.before k lt_i) ∙ prev k lt_i
+          | inr ge_i ↦
+              let l = k - i in
+              let hl : l < 8 = omega in
+              let hk : i + l ≡ k = omega only ge_i in
+              let hst = ap (λ idx. clane_f32 known.borrow-store_f32x8.new idx) (sym hk)
+                        ∙ ap canonicalize (known.store_f32x8.ensures.inside l hl) in
+              let hres = known.dist2_3d_f32x8-res.ensures.value l hl in
+              let l1 = known.load_f32x8.ensures.value l hl ∙ ap (lane_f32 known.args.px.now) hk in
+              let l2 = known.load_f32x8-2.ensures.value l hl ∙ ap (lane_f32 known.args.py.now) hk in
+              let l3 = known.load_f32x8-3.ensures.value l hl ∙ ap (lane_f32 known.args.pz.now) hk in
+              let s1 = splat_lane_eq 8 known.args.qx known.splat-vqx.result l known.splat-vqx.ensures.value hl in
+              let s2 = splat_lane_eq 8 known.args.qy known.splat-vqy.result l known.splat-vqy.ensures.value hl in
+              let s3 = splat_lane_eq 8 known.args.qz known.splat-vqz.result l known.splat-vqz.ensures.value hl in
+              grind_qf only (hst, hres, l1, l2, l3, s1, s2, s3)
+        ])
+
+-- ============================================================================
+-- 2. Deferred-`sqrt` AVX2 min-distance scan (`min_dist_opt`)
+-- ============================================================================
+
+pub min_dist_opt-min_opt_lane-preserved {𝓁} : needs.min_dist_opt-min_opt_lane-preserved-goal {𝓁}
+min_dist_opt-min_opt_lane-preserved known =
+    let i = known.min_opt_main.i in
+    let j = known.min_opt_lane.j in
+    let hj : j < 8 = known.min_opt_lane-test.is in
+    let px = known.args.px.now in
+    let py = known.args.py.now in
+    let pz = known.args.pz.now in
+    let qx = known.args.qx in
+    let qy = known.args.qy in
+    let qz = known.args.qz in
+    let p0 = dist2_3d_spec (lane_f32 px 0) (lane_f32 py 0) (lane_f32 pz 0) qx qy qz in
+    let prev = known.min_opt_lane.invariant.1 in
+    let m = (i + j) - 1 in
+    let hi1 : (i + known.j.result) - 1 ≡ suc m = omega in
+    let hidx : 1 + m ≡ i + j = omega in
+    let el = elem_lane_f32 known.to_array-arr.result j j known.element-arr.value refl known.element-arr.is in
+    let harr : lane_f32 known.to_array-arr.result j ≡ lane_f32 known.dist2_3d_f32x8-vd2.result j =
+        ap (λ xs. lane_f32 xs j) known.to_array-arr.ensures.value in
+    let hvd2 = known.dist2_3d_f32x8-vd2.ensures.value j hj in
+    let l1 = known.load_f32x8.ensures.value j hj in
+    let l2 = known.load_f32x8-2.ensures.value j hj in
+    let l3 = known.load_f32x8-3.ensures.value j hj in
+    let s1 = splat_lane_eq 8 qx known.splat-vqx.result j known.splat-vqx.ensures.value hj in
+    let s2 = splat_lane_eq 8 qy known.splat-vqy.result j known.splat-vqy.ensures.value hj in
+    let s3 = splat_lane_eq 8 qz known.splat-vqz.result j known.splat-vqz.ensures.value hj in
+    let d_spec = dist2_3d_spec (lane_f32 px (i + j)) (lane_f32 py (i + j)) (lane_f32 pz (i + j)) qx qy qz in
+    let hd : canonicalize known.element-arr.value ≡ d_spec =
+        ap canonicalize (el ∙ harr) ∙ hvd2
+        ∙ grind_qf only (l1, l2, l3, s1, s2, s3) in
+    let acc = min_list p0 (dist2_tail px py pz qx qy qz 1 m) in
+    let htail : dist2_tail px py pz qx qy qz 1 ((i + known.j.result) - 1)
+                ≡ dist2_tail px py pz qx qy qz 1 m ++ [ d_spec ] =
+        ap (dist2_tail px py pz qx qy qz 1) hi1
+        ∙ dist2_tail_snoc px py pz qx qy qz 1 m
+        ∙ ap (λ idx. dist2_tail px py pz qx qy qz 1 m
+            ++ [ dist2_3d_spec (lane_f32 px idx) (lane_f32 py idx) (lane_f32 pz idx) qx qy qz ]) hidx in
+    let hspec : min_list p0 (dist2_tail px py pz qx qy qz 1 ((i + known.j.result) - 1))
+                ≡ fmin acc d_spec =
+        ap (min_list p0) htail ∙ min_list_snoc p0 (dist2_tail px py pz qx qy qz 1 m) d_spec in
+    ( omega
+    , elim known.if-d2-best_d2.branch [
+        | inl lt_way ↦
+            ap canonicalize lt_way.best_d2-is
+            ∙ fmin_step_true known.element-arr.value known.min_opt_lane.best_d2 acc d_spec prev hd lt_way.if-d2-best_d2.is
+            ∙ ap canonicalize (sym hspec)
+        | inr ge_way ↦
+            ap canonicalize ge_way.best_d2-is
+            ∙ fmin_step_false known.element-arr.value known.min_opt_lane.best_d2 acc d_spec prev hd ge_way.if-d2-best_d2.is
+            ∙ ap canonicalize (sym hspec)
+      ]
+    )
+
+pub min_dist_opt-min_opt_tail-preserved {𝓁} : needs.min_dist_opt-min_opt_tail-preserved-goal {𝓁}
+min_dist_opt-min_opt_tail-preserved known =
+    let i = known.min_opt_tail.i in
+    let px = known.args.px.now in
+    let py = known.args.py.now in
+    let pz = known.args.pz.now in
+    let qx = known.args.qx in
+    let qy = known.args.qy in
+    let qz = known.args.qz in
+    let p0 = dist2_3d_spec (lane_f32 px 0) (lane_f32 py 0) (lane_f32 pz 0) qx qy qz in
+    let prev = known.min_opt_tail.invariant.2 in
+    let m = i - 1 in
+    let hi1 : known.i.result - 1 ≡ suc m = omega in
+    let hidx : 1 + m ≡ i = omega in
+    let epx = elem_lane_f32 px i i known.element-px-2.value refl known.element-px-2.is in
+    let epy = elem_lane_f32 py i i known.element-py-2.value refl known.element-py-2.is in
+    let epz = elem_lane_f32 pz i i known.element-pz-2.value refl known.element-pz-2.is in
+    let d_spec = dist2_3d_spec (lane_f32 px i) (lane_f32 py i) (lane_f32 pz i) qx qy qz in
+    let hd : canonicalize known.dist2_3d_f32_scalar-d2.result ≡ d_spec =
+        grind_qf only (known.dist2_3d_f32_scalar-d2.ensures.value, epx, epy, epz) in
+    let acc = min_list p0 (dist2_tail px py pz qx qy qz 1 m) in
+    let htail : dist2_tail px py pz qx qy qz 1 (known.i.result - 1)
+                ≡ dist2_tail px py pz qx qy qz 1 m ++ [ d_spec ] =
+        ap (dist2_tail px py pz qx qy qz 1) hi1
+        ∙ dist2_tail_snoc px py pz qx qy qz 1 m
+        ∙ ap (λ idx. dist2_tail px py pz qx qy qz 1 m
+            ++ [ dist2_3d_spec (lane_f32 px idx) (lane_f32 py idx) (lane_f32 pz idx) qx qy qz ]) hidx in
+    let hspec : min_list p0 (dist2_tail px py pz qx qy qz 1 (known.i.result - 1))
+                ≡ fmin acc d_spec =
+        ap (min_list p0) htail ∙ min_list_snoc p0 (dist2_tail px py pz qx qy qz 1 m) d_spec in
+    ( omega
+    , omega
+    , elim known.if-d2-best_d2-2.branch [
+        | inl lt_way ↦
+            ap canonicalize lt_way.best_d2-is
+            ∙ fmin_step_true known.dist2_3d_f32_scalar-d2.result known.min_opt_tail.best_d2 acc d_spec prev hd lt_way.if-d2-best_d2-2.is
+            ∙ ap canonicalize (sym hspec)
+        | inr ge_way ↦
+            ap canonicalize ge_way.best_d2-is
+            ∙ fmin_step_false known.dist2_3d_f32_scalar-d2.result known.min_opt_tail.best_d2 acc d_spec prev hd ge_way.if-d2-best_d2-2.is
+            ∙ ap canonicalize (sym hspec)
+      ]
+    )
+
+-- ============================================================================
+-- 3. In-place KD-tree Lomuto partition (`kd_partition_in_place`)
+-- ============================================================================
+
+pub kd_partition_in_place-kd_part-init {𝓁} : needs.kd_partition_in_place-kd_part-init-goal {𝓁}
+kd_partition_in_place-kd_part-init known =
+    let orig = known.args.items.old in
+    let xs1 = known.borrow-swap.new in
+    let lo = known.args.lo in
+    let hi = known.args.hi in
+    let piv = known.args.pivot_pos in
+    let last = known.last.result in
+    let (x, y, at_piv, at_last, eq_xs1) = known.swap.ensures.value in
+    let hperm : Perm orig xs1 =
+        subst (Perm orig) (sym eq_xs1) (swap_perm_fwd orig piv last x y at_piv at_last) in
+    let hframe : KdFrameUnchanged orig xs1 lo hi =
+        subst (λ l. KdFrameUnchanged orig l lo hi) (sym eq_xs1)
+            (swap_frame orig orig lo hi piv last x y omega omega omega omega (frame_refl orig lo hi)) in
+    let hsub : KdRangeSubset orig xs1 lo hi =
+        subst (λ l. KdRangeSubset orig l lo hi) (sym eq_xs1)
+            (swap_subset orig orig lo hi piv last x y omega omega omega omega omega omega at_piv at_last (subset_refl orig lo hi)) in
+    let hread_last : get_or xs1 last 0 ≡ get_or orig piv 0 =
+        ap (λ l. get_or l last 0) eq_xs1
+        ∙ swap_read_b orig piv last x y omega omega at_piv at_last in
+    let hpiv_lt : piv < length orig = omega in
+    let hpiv_get : get_or orig piv 0 ≡ known.element-items.value =
+        grind_qf only (get_elem?-eq-get_or orig 0 hpiv_lt, known.element-items.is) in
+    let hpiv_last : kd_key_u64 (get_or xs1 last 0) ≡ known.pivot_key.result =
+        ap kd_key_u64 (hread_last ∙ hpiv_get) ∙ grind only known.pivot_key.is in
+    ( omega
+    , omega
+    , omega
+    , known.borrow-swap.length
+    , hperm
+    , hframe
+    , hsub
+    , hpiv_last
+    , λ k h1 h2. absurd omega
+    , λ k h1 h2. absurd omega
+    )
+
+pub kd_partition_in_place-kd_part-preserved {𝓁} : needs.kd_partition_in_place-kd_part-preserved-goal {𝓁}
+kd_partition_in_place-kd_part-preserved known =
+    let orig = known.args.items.old in
+    let xs = known.kd_part.items in
+    let inv = known.kd_part.invariant in
+    let lo = known.args.lo in
+    let hi = known.args.hi in
+    let last = known.last.result in
+    let pkey = known.pivot_key.result in
+    let st = known.kd_part.store in
+    let j = known.kd_part.j in
+    let hj_lt : j < length xs = omega in
+    let hj_get : get_or xs j 0 ≡ known.element-items-2.value =
+        grind_qf only (get_elem?-eq-get_or xs 0 hj_lt, known.element-items-2.is) in
+    elim known.if-items-pivot_key.branch [
+      | inl way ↦
+          let xs1 = way.borrow-swap-then-items-pivot_key.new in
+          let (x, y, at_st, at_j, eq_xs1) = way.swap-then-items-pivot_key.ensures.value in
+          let eq_out : known.if-items-pivot_key.items ≡ set (set xs st y) j x =
+              way.items-is ∙ eq_xs1 in
+          let hperm : Perm orig known.if-items-pivot_key.items =
+              subst (Perm orig) (sym eq_out) (Perm.trans inv.4 (swap_perm_fwd xs st j x y at_st at_j)) in
+          let hframe : KdFrameUnchanged orig known.if-items-pivot_key.items lo hi =
+              subst (λ l. KdFrameUnchanged orig l lo hi) (sym eq_out)
+                  (swap_frame orig xs lo hi st j x y omega omega omega omega inv.5) in
+          let hsub : KdRangeSubset orig known.if-items-pivot_key.items lo hi =
+              subst (λ l. KdRangeSubset orig l lo hi) (sym eq_out)
+                  (swap_subset orig xs lo hi st j x y omega omega omega omega omega omega at_st at_j inv.6) in
+          let hlast : kd_key_u64 (get_or known.if-items-pivot_key.items last 0) ≡ pkey =
+              ap (λ l. kd_key_u64 (get_or l last 0)) eq_out
+              ∙ ap kd_key_u64 (swap_read_other xs st j last x y omega omega)
+              ∙ inv.7 in
+          let hlt_branch : kd_key_u64 (get_or xs j 0) < pkey =
+              subst (λ v. kd_key_u64 v < pkey) (sym hj_get) (grind only way.if-items-pivot_key.is) in
+          let hleft : (k : ℕ) → lo ≤ k → k < known.if-items-pivot_key.store →
+                      kd_key_u64 (get_or known.if-items-pivot_key.items k 0) < pkey =
+              λ k hlo hk.
+                let c : (k < st) ⊎ (k ≡ st) = omega (way.store-is, way.store.is) in
+                elim c [
+                  | inl lt_st ↦
+                      let hr : get_or known.if-items-pivot_key.items k 0 ≡ get_or xs k 0 =
+                          ap (λ l. get_or l k 0) eq_out ∙ swap_read_other xs st j k x y omega omega in
+                      subst (λ v. kd_key_u64 v < pkey) (sym hr) (inv.8 k hlo lt_st)
+                  | inr eq_st ↦
+                      let hr : get_or known.if-items-pivot_key.items k 0 ≡ get_or xs j 0 =
+                          ap (λ l. get_or l k 0) eq_out
+                          ∙ ap (λ idx. get_or (set (set xs st y) j x) idx 0) eq_st
+                          ∙ swap_read_a xs st j x y omega omega at_st at_j in
+                      subst (λ v. kd_key_u64 v < pkey) (sym hr) hlt_branch
+                ] in
+          let hright : (k : ℕ) → known.if-items-pivot_key.store ≤ k → k < known.j.result →
+                       pkey ≤ kd_key_u64 (get_or known.if-items-pivot_key.items k 0) =
+              λ k hst hk.
+                let c : (k < j) ⊎ (k ≡ j) = omega in
+                elim c [
+                  | inl lt_j ↦
+                      let hr : get_or known.if-items-pivot_key.items k 0 ≡ get_or xs k 0 =
+                          ap (λ l. get_or l k 0) eq_out ∙ swap_read_other xs st j k x y (omega (way.store-is, way.store.is)) omega in
+                      subst (λ v. pkey ≤ kd_key_u64 v) (sym hr) (inv.9 k (omega (way.store-is, way.store.is)) lt_j)
+                  | inr eq_j ↦
+                      let st_lt_j : st < j = omega (way.store-is, way.store.is) in
+                      let hr : get_or known.if-items-pivot_key.items k 0 ≡ get_or xs st 0 =
+                          ap (λ l. get_or l k 0) eq_out
+                          ∙ ap (λ idx. get_or (set (set xs st y) j x) idx 0) eq_j
+                          ∙ swap_read_b xs st j x y omega omega at_st at_j in
+                      subst (λ v. pkey ≤ kd_key_u64 v) (sym hr) (inv.9 st omega st_lt_j)
+                ] in
+          ( omega (way.store-is, way.store.is)
+          , omega (way.store-is, way.store.is)
+          , omega
+          , omega
+          , hperm
+          , hframe
+          , hsub
+          , hlast
+          , hleft
+          , hright
+          )
+      | inr way ↦
+          let hge_branch : pkey ≤ kd_key_u64 (get_or xs j 0) =
+              subst (λ v. pkey ≤ kd_key_u64 v) (sym hj_get) (grind only way.if-items-pivot_key.is) in
+          let hperm : Perm orig known.if-items-pivot_key.items =
+              subst (Perm orig) (sym way.items-is) inv.4 in
+          let hframe : KdFrameUnchanged orig known.if-items-pivot_key.items lo hi =
+              subst (λ l. KdFrameUnchanged orig l lo hi) (sym way.items-is) inv.5 in
+          let hsub : KdRangeSubset orig known.if-items-pivot_key.items lo hi =
+              subst (λ l. KdRangeSubset orig l lo hi) (sym way.items-is) inv.6 in
+          let hlast : kd_key_u64 (get_or known.if-items-pivot_key.items last 0) ≡ pkey =
+              ap (λ l. kd_key_u64 (get_or l last 0)) way.items-is ∙ inv.7 in
+          let hleft : (k : ℕ) → lo ≤ k → k < known.if-items-pivot_key.store →
+                      kd_key_u64 (get_or known.if-items-pivot_key.items k 0) < pkey =
+              λ k hlo hk.
+                let hr : get_or known.if-items-pivot_key.items k 0 ≡ get_or xs k 0 =
+                    ap (λ l. get_or l k 0) way.items-is in
+                subst (λ v. kd_key_u64 v < pkey) (sym hr) (inv.8 k hlo (omega way.store-is)) in
+          let hright : (k : ℕ) → known.if-items-pivot_key.store ≤ k → k < known.j.result →
+                       pkey ≤ kd_key_u64 (get_or known.if-items-pivot_key.items k 0) =
+              λ k hst hk.
+                let hr : get_or known.if-items-pivot_key.items k 0 ≡ get_or xs k 0 =
+                    ap (λ l. get_or l k 0) way.items-is in
+                let c : (k < j) ⊎ (k ≡ j) = omega in
+                elim c [
+                  | inl lt_j ↦
+                      subst (λ v. pkey ≤ kd_key_u64 v) (sym hr) (inv.9 k (omega way.store-is) lt_j)
+                  | inr eq_j ↦
+                      subst (λ v. pkey ≤ kd_key_u64 v) (sym (hr ∙ ap (λ idx. get_or xs idx 0) eq_j)) hge_branch
+                ] in
+          ( omega way.store-is
+          , omega way.store-is
+          , omega
+          , omega
+          , hperm
+          , hframe
+          , hsub
+          , hlast
+          , hleft
+          , hright
+          )
+    ]
+
+pub kd_partition_in_place-returns-clause-perm {𝓁} : needs.kd_partition_in_place-returns-clause-perm-goal {𝓁}
+kd_partition_in_place-returns-clause-perm known =
+    let xs = known.kd_part.items in
+    let (x, y, at_st, at_last, eq_xs2) = known.swap-2.ensures.value in
+    let eq_end : known.args.items.new ≡ set (set xs known.kd_part.store y) known.last.result x =
+        known.end-items ∙ eq_xs2 in
+    subst (Perm known.args.items.old) (sym eq_end)
+        (Perm.trans known.kd_part.invariant.4 (swap_perm_fwd xs known.kd_part.store known.last.result x y at_st at_last))
+
+pub kd_partition_in_place-returns-clause-subset {𝓁} : needs.kd_partition_in_place-returns-clause-subset-goal {𝓁}
+kd_partition_in_place-returns-clause-subset known =
+    let xs = known.kd_part.items in
+    let (x, y, at_st, at_last, eq_xs2) = known.swap-2.ensures.value in
+    let eq_end : known.args.items.new ≡ set (set xs known.kd_part.store y) known.last.result x =
+        known.end-items ∙ eq_xs2 in
+    subst (λ l. KdRangeSubset known.args.items.old l known.args.lo known.args.hi) (sym eq_end)
+        (swap_subset known.args.items.old xs known.args.lo known.args.hi
+            known.kd_part.store known.last.result x y omega omega omega omega omega omega
+            at_st at_last known.kd_part.invariant.6)
+
+-- ============================================================================
+-- 4. Total in-place quickselect (`kd_select_nth_opt`)
+-- ============================================================================
+
+pub kd_select_nth_opt-kd_sel-init {𝓁} : needs.kd_select_nth_opt-kd_sel-init-goal {𝓁}
+kd_select_nth_opt-kd_sel-init known =
+    ( omega
+    , omega
+    , omega
+    , omega
+    , refl
+    , Perm.refl known.args.items.old
+    , frame_refl known.args.items.old known.args.lo known.args.hi
+    , λ a b h1 h2 h3 h4. absurd omega
+    , λ a b h1 h2 h3 h4. absurd omega
+    )
+
+pub kd_select_nth_opt-returns-then-split-target-clause-perm {𝓁} : needs.kd_select_nth_opt-returns-then-split-target-clause-perm-goal {𝓁}
+kd_select_nth_opt-returns-then-split-target-clause-perm known =
+    subst (Perm known.args.items.old) (sym known.end-items)
+        (Perm.trans known.kd_sel.invariant.5 known.kd_partition_in_place-split.ensures.perm)
+
+pub kd_select_nth_opt-kd_sel-preserved {𝓁} : needs.kd_select_nth_opt-kd_sel-preserved-goal {𝓁}
+kd_select_nth_opt-kd_sel-preserved known =
+    let orig = known.args.items.old in
+    let xs = known.kd_sel.items in
+    let xs1 = known.borrow-kd_partition_in_place.new in
+    let inv = known.kd_sel.invariant in
+    let ens = known.kd_partition_in_place-split.ensures in
+    let lo = known.args.lo in
+    let hi = known.args.hi in
+    let cur_lo = known.kd_sel.cur_lo in
+    let cur_hi = known.kd_sel.cur_hi in
+    let sp = known.kd_partition_in_place-split.result in
+    let hperm : Perm orig xs1 = Perm.trans inv.5 ens.perm in
+    let hframe : KdFrameUnchanged orig xs1 lo hi =
+        λ k hout.
+          let hout_sub : (k < cur_lo) ⊎ (cur_hi ≤ k) =
+              elim hout [ | inl h ↦ inl omega | inr h ↦ inr omega ] in
+          ens.frame k hout_sub ∙ inv.6 k hout in
+    let old_left_kept : (a b : ℕ) → lo ≤ a → a < cur_lo → cur_lo ≤ b → b < hi →
+                        kd_key_u64 (get_or xs1 a 0) ≤ kd_key_u64 (get_or xs1 b 0) =
+        λ a b ha1 ha2 hb1 hb2.
+          let ha_eq : get_or xs1 a 0 ≡ get_or xs a 0 = ens.frame a (inl ha2) in
+          let c : (b < cur_hi) ⊎ (cur_hi ≤ b) = omega in
+          elim c [
+            | inl in_sub ↦
+                let (j, jl, jh, jeq) = ens.subset b hb1 in_sub in
+                let hle : kd_key_u64 (get_or xs a 0) ≤ kd_key_u64 (get_or xs j 0) =
+                    inv.7 a j ha1 ha2 jl omega in
+                omega (ap kd_key_u64 ha_eq, ap kd_key_u64 jeq, hle)
+            | inr out_sub ↦
+                let hb_eq : get_or xs1 b 0 ≡ get_or xs b 0 = ens.frame b (inr out_sub) in
+                let hle = inv.7 a b ha1 ha2 hb1 hb2 in
+                omega (ap kd_key_u64 ha_eq, ap kd_key_u64 hb_eq, hle)
+          ] in
+    let old_right_kept : (a b : ℕ) → lo ≤ a → a < cur_hi → cur_hi ≤ b → b < hi →
+                         kd_key_u64 (get_or xs1 a 0) ≤ kd_key_u64 (get_or xs1 b 0) =
+        λ a b ha1 ha2 hb1 hb2.
+          let hb_eq : get_or xs1 b 0 ≡ get_or xs b 0 = ens.frame b (inr hb1) in
+          let c : (a < cur_lo) ⊎ (cur_lo ≤ a) = omega in
+          elim c [
+            | inl out_sub ↦
+                let ha_eq : get_or xs1 a 0 ≡ get_or xs a 0 = ens.frame a (inl out_sub) in
+                let hle = inv.8 a b ha1 ha2 hb1 hb2 in
+                omega (ap kd_key_u64 ha_eq, ap kd_key_u64 hb_eq, hle)
+            | inr in_sub ↦
+                let (j, jl, jh, jeq) = ens.subset a in_sub ha2 in
+                let hle : kd_key_u64 (get_or xs j 0) ≤ kd_key_u64 (get_or xs b 0) =
+                    inv.8 j b omega jh hb1 hb2 in
+                omega (ap kd_key_u64 jeq, ap kd_key_u64 hb_eq, hle)
+          ] in
+    elim known.if-split-target-else-split-target.branch [
+      | inl way ↦
+          let new_lo : known.if-split-target-else-split-target.cur_lo ≡ sp + 1 =
+              way.cur_lo-is ∙ way.cur_lo.is in
+          let new_hi : known.if-split-target-else-split-target.cur_hi ≡ cur_hi =
+              way.cur_hi-is in
+          let hleft_new : (a b : ℕ) → lo ≤ a → a < known.if-split-target-else-split-target.cur_lo →
+                          known.if-split-target-else-split-target.cur_lo ≤ b → b < hi →
+                          kd_key_u64 (get_or xs1 a 0) ≤ kd_key_u64 (get_or xs1 b 0) =
+              λ a b ha1 ha2 hb1 hb2.
+                let ca : (a < cur_lo) ⊎ (cur_lo ≤ a) = omega in
+                elim ca [
+                  | inl lt_cl ↦ old_left_kept a b ha1 lt_cl (omega new_lo) hb2
+                  | inr ge_cl ↦
+                      let cb : (b < cur_hi) ⊎ (cur_hi ≤ b) = omega in
+                      elim cb [
+                        | inl lt_ch ↦
+                            let h_a_sp : kd_key_u64 (get_or xs1 a 0) ≤ kd_key_u64 (get_or xs1 sp 0) =
+                                let cs : (a < sp) ⊎ (a ≡ sp) = omega new_lo in
+                                elim cs [
+                                  | inl lt_sp ↦ ens.part.0 a ge_cl lt_sp
+                                  | inr eq_sp ↦ omega (ap (λ idx. kd_key_u64 (get_or xs1 idx 0)) eq_sp)
+                                ] in
+                            let h_sp_b : kd_key_u64 (get_or xs1 sp 0) ≤ kd_key_u64 (get_or xs1 b 0) =
+                                ens.part.1 b (omega new_lo) lt_ch in
+                            omega (h_a_sp, h_sp_b)
+                        | inr ge_ch ↦ old_right_kept a b ha1 (omega new_lo) ge_ch hb2
+                      ]
+                ] in
+          let hright_new : (a b : ℕ) → lo ≤ a → a < known.if-split-target-else-split-target.cur_hi →
+                           known.if-split-target-else-split-target.cur_hi ≤ b → b < hi →
+                           kd_key_u64 (get_or xs1 a 0) ≤ kd_key_u64 (get_or xs1 b 0) =
+              λ a b ha1 ha2 hb1 hb2. old_right_kept a b ha1 (omega new_hi) (omega new_hi) hb2 in
+          ( omega new_lo
+          , omega (new_lo, way.if-split-target-else-split-target.is)
+          , omega new_hi
+          , omega new_hi
+          , omega ens.len
+          , hperm
+          , hframe
+          , hleft_new
+          , hright_new
+          )
+      | inr way ↦
+          let new_lo : known.if-split-target-else-split-target.cur_lo ≡ cur_lo =
+              way.cur_lo-is in
+          let new_hi : known.if-split-target-else-split-target.cur_hi ≡ sp =
+              way.cur_hi-is in
+          let hleft_new : (a b : ℕ) → lo ≤ a → a < known.if-split-target-else-split-target.cur_lo →
+                          known.if-split-target-else-split-target.cur_lo ≤ b → b < hi →
+                          kd_key_u64 (get_or xs1 a 0) ≤ kd_key_u64 (get_or xs1 b 0) =
+              λ a b ha1 ha2 hb1 hb2. old_left_kept a b ha1 (omega new_lo) (omega new_lo) hb2 in
+          let hright_new : (a b : ℕ) → lo ≤ a → a < known.if-split-target-else-split-target.cur_hi →
+                           known.if-split-target-else-split-target.cur_hi ≤ b → b < hi →
+                           kd_key_u64 (get_or xs1 a 0) ≤ kd_key_u64 (get_or xs1 b 0) =
+              λ a b ha1 ha2 hb1 hb2.
+                let cb : (b < cur_hi) ⊎ (cur_hi ≤ b) = omega in
+                elim cb [
+                  | inr ge_ch ↦ old_right_kept a b ha1 (omega new_hi) ge_ch hb2
+                  | inl lt_ch ↦
+                      let ca : (a < cur_lo) ⊎ (cur_lo ≤ a) = omega in
+                      elim ca [
+                        | inl lt_cl ↦ old_left_kept a b ha1 lt_cl (omega new_hi) hb2
+                        | inr ge_cl ↦
+                            let h_a_sp : kd_key_u64 (get_or xs1 a 0) ≤ kd_key_u64 (get_or xs1 sp 0) =
+                                ens.part.0 a ge_cl (omega new_hi) in
+                            let h_sp_b : kd_key_u64 (get_or xs1 sp 0) ≤ kd_key_u64 (get_or xs1 b 0) =
+                                let cs : (sp < b) ⊎ (sp ≡ b) = omega new_hi in
+                                elim cs [
+                                  | inl lt_b ↦ ens.part.1 b lt_b lt_ch
+                                  | inr eq_b ↦ omega (ap (λ idx. kd_key_u64 (get_or xs1 idx 0)) eq_b)
+                                ] in
+                            omega (h_a_sp, h_sp_b)
+                      ]
+                ] in
+          ( omega new_lo
+          , omega new_lo
+          , omega (new_hi, way.if-split-target-else-split-target.is, known.if-split-target.is)
+          , omega new_hi
+          , omega ens.len
+          , hperm
+          , hframe
+          , hleft_new
+          , hright_new
+          )
+    ]

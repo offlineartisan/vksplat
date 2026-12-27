@@ -1,0 +1,339 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Exact IEEE-754 binary32 and exact rational ℚ soundness theorems for KD-tree
+-- squared-distance hyperplane pruning (`diff * diff < best_dist2`).
+
+from Rattle.dsp_core.specs.Lemmas.SqrtMono use sqrt_val_mono
+from Rattle.vksplat_base.specs use dist2_3d_q, dist2_3d_spec
+use RattleFloats.Ieee as F
+from RattleFloats.Ieee use Float, Format, binary32
+from RattleFloats.Proofs.Bounds use T_of_true
+from RattleFloats.Proofs.Compare use lt_iff
+from RattleFloats.Proofs.FloatOps use InRange, add_val, mul_val, sub_val
+from RattleFloats.Proofs.Rounding use fl-fl, fl-neg, fl_mono, fl_nonneg
+from RattleFloats.Solve.Rat use atom, follows, lin, ◌&◌
+from RattleFloats.Value use IsFinite, fl, root_to_round, val
+from reals.Rational.Rat use neg, ℚ, 𝟘, ◌*◌, ◌+◌, ◌-◌, ◌≤◌
+from reals.Rational.RatLaws use mul_nonneg, total, ≤_dec, ≤_trans
+from std.Bool use false, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, subst₂, sym, ◌∙◌, ◌≡◌
+
+fl_zero_q : (f : Format) → fl f 𝟘 ≡ 𝟘
+fl_zero_q f =
+    let hneg0 : neg 𝟘 ≡ 𝟘 = lin tt (reify atom) unfold follows in tt in
+    let h : fl f 𝟘 ≡ neg (fl f 𝟘) = ap (fl f) (sym hneg0) ∙ fl-neg f 𝟘 in
+    lin h (reify atom) unfold follows in tt
+
+-- Split plane `s` separates query coordinate `q` and point coordinate `p`.
+abbrev pub Separated : ℚ → ℚ → ℚ → Type 0
+Separated q s p = ((q ≤ s) × (s ≤ p)) ⊎ ((p ≤ s) × (s ≤ q))
+
+-- Any rational square is non-negative.
+pub sq_nonneg_q : (x : ℚ) → 𝟘 ≤ x * x
+sq_nonneg_q x =
+    elim (≤_dec 𝟘 x) [
+      | inl nn ↦ mul_nonneg x x nn nn
+      | inr lt ↦
+          let le0 : x ≤ 𝟘 = total _ _ lt in
+          let neg_nn : 𝟘 ≤ 𝟘 - x = lin le0 (reify atom) unfold follows in tt in
+          let prod_nn : 𝟘 ≤ (𝟘 - x) * (𝟘 - x) = mul_nonneg (𝟘 - x) (𝟘 - x) neg_nn neg_nn in
+          lin prod_nn (reify atom) unfold follows in tt
+    ]
+
+-- Monotonicity of squaring when `b` lies between `0` and `a`.
+pub sq_mono_between_q : (a b : ℚ)
+    → (((a ≤ b) × (b ≤ 𝟘)) ⊎ ((𝟘 ≤ b) × (b ≤ a)))
+    → b * b ≤ a * a
+sq_mono_between_q a b h =
+    elim h [
+      | inl (h1, h2) ↦
+          let d1 : 𝟘 ≤ b - a = lin h1 (reify atom) unfold follows in tt in
+          let d2 : 𝟘 ≤ 𝟘 - (a + b) = lin (h1 & h2) (reify atom) unfold follows in tt in
+          let prod : 𝟘 ≤ (b - a) * (𝟘 - (a + b)) = mul_nonneg _ _ d1 d2 in
+          lin prod (reify atom) unfold follows in tt
+      | inr (h1, h2) ↦
+          let d1 : 𝟘 ≤ a - b = lin h2 (reify atom) unfold follows in tt in
+          let d2 : 𝟘 ≤ a + b = lin (h1 & h2) (reify atom) unfold follows in tt in
+          let prod : 𝟘 ≤ (a - b) * (a + b) = mul_nonneg _ _ d1 d2 in
+          lin prod (reify atom) unfold follows in tt
+    ]
+
+-- Exact rational ℚ KD-tree hyperplane pruning lower bound (all 3 axes, unconditional).
+pub kd_prune_sound_x_q : (px py pz qx qy qz s : ℚ)
+    → Separated qx s px
+    → (qx - s) * (qx - s) ≤ dist2_3d_q px py pz qx qy qz
+kd_prune_sound_x_q px py pz qx qy qz s sep =
+    let hord : (((qx - px ≤ qx - s) × (qx - s ≤ 𝟘)) ⊎ ((𝟘 ≤ qx - s) × (qx - s ≤ qx - px))) =
+      elim sep [
+        | inl (h1, h2) ↦ inl (lin h2 (reify atom) unfold follows in tt, lin h1 (reify atom) unfold follows in tt)
+        | inr (h1, h2) ↦ inr (lin h2 (reify atom) unfold follows in tt, lin h1 (reify atom) unfold follows in tt)
+      ] in
+    let hsq = sq_mono_between_q (qx - px) (qx - s) hord in
+    let hy = sq_nonneg_q (qy - py) in
+    let hz = sq_nonneg_q (qz - pz) in
+    lin (hsq & hy & hz) (reify atom) unfold follows in tt
+
+pub kd_prune_sound_y_q : (px py pz qx qy qz s : ℚ)
+    → Separated qy s py
+    → (qy - s) * (qy - s) ≤ dist2_3d_q px py pz qx qy qz
+kd_prune_sound_y_q px py pz qx qy qz s sep =
+    let hord : (((qy - py ≤ qy - s) × (qy - s ≤ 𝟘)) ⊎ ((𝟘 ≤ qy - s) × (qy - s ≤ qy - py))) =
+      elim sep [
+        | inl (h1, h2) ↦ inl (lin h2 (reify atom) unfold follows in tt, lin h1 (reify atom) unfold follows in tt)
+        | inr (h1, h2) ↦ inr (lin h2 (reify atom) unfold follows in tt, lin h1 (reify atom) unfold follows in tt)
+      ] in
+    let hsq = sq_mono_between_q (qy - py) (qy - s) hord in
+    let hx = sq_nonneg_q (qx - px) in
+    let hz = sq_nonneg_q (qz - pz) in
+    lin (hsq & hx & hz) (reify atom) unfold follows in tt
+
+pub kd_prune_sound_z_q : (px py pz qx qy qz s : ℚ)
+    → Separated qz s pz
+    → (qz - s) * (qz - s) ≤ dist2_3d_q px py pz qx qy qz
+kd_prune_sound_z_q px py pz qx qy qz s sep =
+    let hord : (((qz - pz ≤ qz - s) × (qz - s ≤ 𝟘)) ⊎ ((𝟘 ≤ qz - s) × (qz - s ≤ qz - pz))) =
+      elim sep [
+        | inl (h1, h2) ↦ inl (lin h2 (reify atom) unfold follows in tt, lin h1 (reify atom) unfold follows in tt)
+        | inr (h1, h2) ↦ inr (lin h2 (reify atom) unfold follows in tt, lin h1 (reify atom) unfold follows in tt)
+      ] in
+    let hsq = sq_mono_between_q (qz - pz) (qz - s) hord in
+    let hx = sq_nonneg_q (qx - px) in
+    let hy = sq_nonneg_q (qy - py) in
+    lin (hsq & hx & hy) (reify atom) unfold follows in tt
+
+-- Rounded float addition with a non-negative summand never decreases a rounded value.
+fl_add_ge_left : (f : Format) (x y : Float) (rx : ℚ)
+    → IsFinite x → IsFinite y
+    → val x ≡ fl f rx
+    → 𝟘 ≤ val y
+    → InRange f (val x + val y)
+    → IsFinite (F.add f x y) × (val x ≤ val (F.add f x y))
+fl_add_ge_left f x y rx fx fy vx_fl nny r_add =
+    let (fadd, vadd) = add_val f x y fx fy r_add in
+    let h1 : val x ≤ val x + val y = lin nny (reify atom) unfold follows in tt in
+    let h2 : fl f (val x) ≤ fl f (val x + val y) = fl_mono f _ _ h1 in
+    let hfx : fl f (val x) ≡ val x =
+      subst (λ z. fl f z ≡ z) (sym vx_fl) (fl-fl f rx) in
+    (fadd, subst₂ ◌≤◌ hfx (sym vadd) h2)
+
+fl_add_ge_right : (f : Format) (x y : Float) (ry : ℚ)
+    → IsFinite x → IsFinite y
+    → val y ≡ fl f ry
+    → 𝟘 ≤ val x
+    → InRange f (val x + val y)
+    → IsFinite (F.add f x y) × (val y ≤ val (F.add f x y))
+fl_add_ge_right f x y ry fx fy vy_fl nnx r_add =
+    let (fadd, vadd) = add_val f x y fx fy r_add in
+    let h1 : val y ≤ val x + val y = lin nnx (reify atom) unfold follows in tt in
+    let h2 : fl f (val y) ≤ fl f (val x + val y) = fl_mono f _ _ h1 in
+    let hfy : fl f (val y) ≡ val y =
+      subst (λ z. fl f z ≡ z) (sym vy_fl) (fl-fl f ry) in
+    (fadd, subst₂ ◌≤◌ hfy (sym vadd) h2)
+
+-- IEEE-754 single-axis separation implies `val (diff * diff) ≤ val (da * da)` after rounding.
+pub axis_diff_sq_le_32 : (f : Format) (q s p : Float)
+    → IsFinite q → IsFinite s → IsFinite p
+    → Separated (val q) (val s) (val p)
+    → InRange f (val q - val s)
+    → InRange f (val q - val p)
+    → InRange f (val (F.sub f q s) * val (F.sub f q s))
+    → InRange f (val (F.sub f q p) * val (F.sub f q p))
+    → val (F.mul f (F.sub f q s) (F.sub f q s))
+      ≤ val (F.mul f (F.sub f q p) (F.sub f q p))
+axis_diff_sq_le_32 f q s p fq fs fp sep r_qs r_qp r_sq_qs r_sq_qp =
+    let diff = F.sub f q s in
+    let da = F.sub f q p in
+    let (fdiff, vdiff) = sub_val f q s fq fs r_qs in
+    let (fda, vda) = sub_val f q p fq fp r_qp in
+    let (_, vsq_diff) = mul_val f diff diff fdiff fdiff r_sq_qs in
+    let (_, vsq_da) = mul_val f da da fda fda r_sq_qp in
+    let hord : (((val da ≤ val diff) × (val diff ≤ 𝟘)) ⊎ ((𝟘 ≤ val diff) × (val diff ≤ val da))) =
+      elim sep [
+        | inl (h1, h2) ↦
+            let d_le_0 : fl f (val q - val s) ≤ 𝟘 =
+              subst (λ z. fl f (val q - val s) ≤ z) (fl_zero_q f)
+                (fl_mono f (val q - val s) 𝟘 (lin h1 (reify atom) unfold follows in tt)) in
+            let da_le_d : fl f (val q - val p) ≤ fl f (val q - val s) =
+              fl_mono f (val q - val p) (val q - val s) (lin h2 (reify atom) unfold follows in tt) in
+            inl (subst₂ ◌≤◌ (sym vda) (sym vdiff) da_le_d, subst (λ z. z ≤ 𝟘) (sym vdiff) d_le_0)
+        | inr (h1, h2) ↦
+            let d_ge_0 : 𝟘 ≤ fl f (val q - val s) =
+              fl_nonneg f (val q - val s) (lin h2 (reify atom) unfold follows in tt) in
+            let d_le_da : fl f (val q - val s) ≤ fl f (val q - val p) =
+              fl_mono f (val q - val s) (val q - val p) (lin h1 (reify atom) unfold follows in tt) in
+            inr (subst (λ z. 𝟘 ≤ z) (sym vdiff) d_ge_0, subst₂ ◌≤◌ (sym vdiff) (sym vda) d_le_da)
+      ] in
+    let hsq : val diff * val diff ≤ val da * val da = sq_mono_between_q (val da) (val diff) hord in
+    let hfl : fl f (val diff * val diff) ≤ fl f (val da * val da) = fl_mono f _ _ hsq in
+    subst₂ ◌≤◌ (sym vsq_diff) (sym vsq_da) hfl
+
+-- Bundle of finite/in-range hypotheses for evaluating `dist2_3d_spec px py pz qx qy qz`.
+abbrev pub Dist2InRange : Float → Float → Float → Float → Float → Float → Type 0
+Dist2InRange px py pz qx qy qz =
+    let dx = F.sub binary32 qx px in
+    let dy = F.sub binary32 qy py in
+    let dz = F.sub binary32 qz pz in
+    let dx2 = F.mul binary32 dx dx in
+    let dy2 = F.mul binary32 dy dy in
+    let dz2 = F.mul binary32 dz dz in
+    let sxy = F.add binary32 dx2 dy2 in
+    IsFinite px × IsFinite py × IsFinite pz × IsFinite qx × IsFinite qy × IsFinite qz
+    × InRange binary32 (val qx - val px)
+    × InRange binary32 (val qy - val py)
+    × InRange binary32 (val qz - val pz)
+    × InRange binary32 (val dx * val dx)
+    × InRange binary32 (val dy * val dy)
+    × InRange binary32 (val dz * val dz)
+    × InRange binary32 (val dx2 + val dy2)
+    × InRange binary32 (val sxy + val dz2)
+
+-- Exact IEEE-754 binary32 component lower bounds: `dx^2, dy^2, dz^2 ≤ dist2_3d_spec` and `0 ≤ dist2`.
+pub dist2_3d_components_le_32 : (px py pz qx qy qz : Float)
+    → Dist2InRange px py pz qx qy qz
+    → let dx = F.sub binary32 qx px in
+      let dy = F.sub binary32 qy py in
+      let dz = F.sub binary32 qz pz in
+      let d2 = dist2_3d_spec px py pz qx qy qz in
+      IsFinite d2
+      × (𝟘 ≤ val d2)
+      × (val (F.mul binary32 dx dx) ≤ val d2)
+      × (val (F.mul binary32 dy dy) ≤ val d2)
+      × (val (F.mul binary32 dz dz) ≤ val d2)
+dist2_3d_components_le_32 px py pz qx qy qz (fpx, fpy, fpz, fqx, fqy, fqz, rdx, rdy, rdz, rdx2, rdy2, rdz2, rxy, rxyz) =
+    let dx = F.sub binary32 qx px in
+    let dy = F.sub binary32 qy py in
+    let dz = F.sub binary32 qz pz in
+    let dx2 = F.mul binary32 dx dx in
+    let dy2 = F.mul binary32 dy dy in
+    let dz2 = F.mul binary32 dz dz in
+    let sxy = F.add binary32 dx2 dy2 in
+    let (fdx, _) = sub_val binary32 qx px fqx fpx rdx in
+    let (fdy, _) = sub_val binary32 qy py fqy fpy rdy in
+    let (fdz, _) = sub_val binary32 qz pz fqz fpz rdz in
+    let (fdx2, vdx2) = mul_val binary32 dx dx fdx fdx rdx2 in
+    let (fdy2, vdy2) = mul_val binary32 dy dy fdy fdy rdy2 in
+    let (fdz2, vdz2) = mul_val binary32 dz dz fdz fdz rdz2 in
+    let nn_dx2 : 𝟘 ≤ val dx2 = subst (λ z. 𝟘 ≤ z) (sym vdx2) (fl_nonneg binary32 _ (sq_nonneg_q (val dx))) in
+    let nn_dy2 : 𝟘 ≤ val dy2 = subst (λ z. 𝟘 ≤ z) (sym vdy2) (fl_nonneg binary32 _ (sq_nonneg_q (val dy))) in
+    let nn_dz2 : 𝟘 ≤ val dz2 = subst (λ z. 𝟘 ≤ z) (sym vdz2) (fl_nonneg binary32 _ (sq_nonneg_q (val dz))) in
+    let (fsxy, le_x_xy) = fl_add_ge_left binary32 dx2 dy2 (val dx * val dx) fdx2 fdy2 vdx2 nn_dy2 rxy in
+    let (_, le_y_xy) = fl_add_ge_right binary32 dx2 dy2 (val dy * val dy) fdx2 fdy2 vdy2 nn_dx2 rxy in
+    let (_, vsxy) = add_val binary32 dx2 dy2 fdx2 fdy2 rxy in
+    let nn_sxy : 𝟘 ≤ val sxy = ≤_trans _ _ _ nn_dx2 le_x_xy in
+    let (fd2, le_xy_d2) = fl_add_ge_left binary32 sxy dz2 (val dx2 + val dy2) fsxy fdz2 vsxy nn_dz2 rxyz in
+    let (_, le_z_d2) = fl_add_ge_right binary32 sxy dz2 (val dz * val dz) fsxy fdz2 vdz2 nn_sxy rxyz in
+    ( fd2
+    , ≤_trans _ _ _ nn_sxy le_xy_d2
+    , ≤_trans _ _ _ le_x_xy le_xy_d2
+    , ≤_trans _ _ _ le_y_xy le_xy_d2
+    , le_z_d2
+    )
+
+-- Exact IEEE-754 binary32 KD-tree hyperplane pruning lower bound (X, Y, Z axes).
+pub kd_prune_sound_x_32 : (px py pz qx qy qz s : Float)
+    → IsFinite s
+    → Dist2InRange px py pz qx qy qz
+    → Separated (val qx) (val s) (val px)
+    → InRange binary32 (val qx - val s)
+    → InRange binary32 (val (F.sub binary32 qx s) * val (F.sub binary32 qx s))
+    → val (F.mul binary32 (F.sub binary32 qx s) (F.sub binary32 qx s))
+      ≤ val (dist2_3d_spec px py pz qx qy qz)
+kd_prune_sound_x_32 px py pz qx qy qz s fs hr sep r_qs r_sq =
+    let h1 = axis_diff_sq_le_32 binary32 qx s px hr.3 fs hr.0 sep r_qs hr.6 r_sq hr.9 in
+    let h2 = (dist2_3d_components_le_32 px py pz qx qy qz hr).2 in
+    ≤_trans _ _ _ h1 h2
+
+pub kd_prune_sound_y_32 : (px py pz qx qy qz s : Float)
+    → IsFinite s
+    → Dist2InRange px py pz qx qy qz
+    → Separated (val qy) (val s) (val py)
+    → InRange binary32 (val qy - val s)
+    → InRange binary32 (val (F.sub binary32 qy s) * val (F.sub binary32 qy s))
+    → val (F.mul binary32 (F.sub binary32 qy s) (F.sub binary32 qy s))
+      ≤ val (dist2_3d_spec px py pz qx qy qz)
+kd_prune_sound_y_32 px py pz qx qy qz s fs hr sep r_qs r_sq =
+    let h1 = axis_diff_sq_le_32 binary32 qy s py hr.4 fs hr.1 sep r_qs hr.7 r_sq hr.10 in
+    let h2 = (dist2_3d_components_le_32 px py pz qx qy qz hr).3 in
+    ≤_trans _ _ _ h1 h2
+
+pub kd_prune_sound_z_32 : (px py pz qx qy qz s : Float)
+    → IsFinite s
+    → Dist2InRange px py pz qx qy qz
+    → Separated (val qz) (val s) (val pz)
+    → InRange binary32 (val qz - val s)
+    → InRange binary32 (val (F.sub binary32 qz s) * val (F.sub binary32 qz s))
+    → val (F.mul binary32 (F.sub binary32 qz s) (F.sub binary32 qz s))
+      ≤ val (dist2_3d_spec px py pz qx qy qz)
+kd_prune_sound_z_32 px py pz qx qy qz s fs hr sep r_qs r_sq =
+    let h1 = axis_diff_sq_le_32 binary32 qz s pz hr.5 fs hr.2 sep r_qs hr.8 r_sq hr.11 in
+    let h2 = (dist2_3d_components_le_32 px py pz qx qy qz hr).4 in
+    ≤_trans _ _ _ h1 h2
+
+-- Pruning corollary: if `best_d2 ≤ diff^2` and `diff^2 ≤ d2`, then neither `d2 < best_d2`
+-- nor `sqrt(d2) < sqrt(best_d2)` can hold in IEEE-754 binary32.
+pub kd_prune_no_closer_32 : (best_d2 diff2 d2 : Float)
+    → IsFinite best_d2 → IsFinite d2
+    → 𝟘 ≤ val best_d2
+    → val best_d2 ≤ val diff2 → val diff2 ≤ val d2
+    → InRange binary32 (root_to_round (val best_d2))
+    → InRange binary32 (root_to_round (val d2))
+    → (F.lt d2 best_d2 ≡ false) × (F.lt (F.sqrt binary32 d2) (F.sqrt binary32 best_d2) ≡ false)
+kd_prune_no_closer_32 best_d2 diff2 d2 fbest fd2 nnbest le1 le2 rbest rd2 =
+    let le_bd : val best_d2 ≤ val d2 = ≤_trans _ _ _ le1 le2 in
+    let h_d2 : F.lt d2 best_d2 ≡ false =
+      elim (F.lt d2 best_d2) as (λ t. (F.lt d2 best_d2 ≡ t) → F.lt d2 best_d2 ≡ false) [
+        | false ↦ λ e. e
+        | true ↦ λ e. absurd ((lt_iff d2 best_d2 fd2 fbest).0 (T_of_true _ e) le_bd)
+      ] refl in
+    let (fsb, fsd, le_sqrt) = sqrt_val_mono binary32 best_d2 d2 fbest fd2 nnbest le_bd rbest rd2 in
+    let h_sq : F.lt (F.sqrt binary32 d2) (F.sqrt binary32 best_d2) ≡ false =
+      elim (F.lt (F.sqrt binary32 d2) (F.sqrt binary32 best_d2))
+        as (λ t. (F.lt (F.sqrt binary32 d2) (F.sqrt binary32 best_d2) ≡ t)
+            → F.lt (F.sqrt binary32 d2) (F.sqrt binary32 best_d2) ≡ false) [
+        | false ↦ λ e. e
+        | true ↦ λ e. absurd ((lt_iff _ _ fsd fsb).0 (T_of_true _ e) le_sqrt)
+      ] refl in
+    (h_d2, h_sq)
+
+-- Exact IEEE-754 binary32 3D box-distance pruning soundness:
+-- If per-axis lower bounds satisfy `val bx ≤ val dx^2`, `val by ≤ val dy^2`, `val bz ≤ val dz^2`,
+-- then `val ((bx + by) + bz) ≤ val (dist2_3d_spec px py pz qx qy qz)` in binary32 arithmetic.
+pub kd_box_prune_sound_32 : (px py pz qx qy qz bx by bz : Float)
+    → IsFinite bx → IsFinite by → IsFinite bz
+    → Dist2InRange px py pz qx qy qz
+    → val bx ≤ val (F.mul binary32 (F.sub binary32 qx px) (F.sub binary32 qx px))
+    → val by ≤ val (F.mul binary32 (F.sub binary32 qy py) (F.sub binary32 qy py))
+    → val bz ≤ val (F.mul binary32 (F.sub binary32 qz pz) (F.sub binary32 qz pz))
+    → InRange binary32 (val bx + val by)
+    → InRange binary32 (val (F.add binary32 bx by) + val bz)
+    → IsFinite (F.add binary32 (F.add binary32 bx by) bz)
+      × (val (F.add binary32 (F.add binary32 bx by) bz) ≤ val (dist2_3d_spec px py pz qx qy qz))
+kd_box_prune_sound_32 px py pz qx qy qz bx by bz fbx fby fbz hr lbx lby lbz rbxy rbxyz =
+    let dx = F.sub binary32 qx px in
+    let dy = F.sub binary32 qy py in
+    let dz = F.sub binary32 qz pz in
+    let dx2 = F.mul binary32 dx dx in
+    let dy2 = F.mul binary32 dy dy in
+    let dz2 = F.mul binary32 dz dz in
+    let sxy = F.add binary32 dx2 dy2 in
+    let bxy = F.add binary32 bx by in
+    let (fdx, _) = sub_val binary32 qx px hr.3 hr.0 hr.6 in
+    let (fdy, _) = sub_val binary32 qy py hr.4 hr.1 hr.7 in
+    let (fdz, _) = sub_val binary32 qz pz hr.5 hr.2 hr.8 in
+    let (fdx2, _) = mul_val binary32 dx dx fdx fdx hr.9 in
+    let (fdy2, _) = mul_val binary32 dy dy fdy fdy hr.10 in
+    let (fdz2, _) = mul_val binary32 dz dz fdz fdz hr.11 in
+    let (fsxy, vsxy) = add_val binary32 dx2 dy2 fdx2 fdy2 hr.12 in
+    let (_, vd2) = add_val binary32 sxy dz2 fsxy fdz2 hr.13 in
+    let (fbxy, vbxy) = add_val binary32 bx by fbx fby rbxy in
+    let (fbxyz, vbxyz) = add_val binary32 bxy bz fbxy fbz rbxyz in
+    let hxy_q : val bx + val by ≤ val dx2 + val dy2 =
+      lin (lbx & lby) (reify atom) unfold follows in tt in
+    let hxy : val bxy ≤ val sxy =
+      subst₂ ◌≤◌ (sym vbxy) (sym vsxy) (fl_mono binary32 _ _ hxy_q) in
+    let hxyz_q : val bxy + val bz ≤ val sxy + val dz2 =
+      lin (hxy & lbz) (reify atom) unfold follows in tt in
+    let hxyz : val (F.add binary32 bxy bz) ≤ val (dist2_3d_spec px py pz qx qy qz) =
+      subst₂ ◌≤◌ (sym vbxyz) (sym vd2) (fl_mono binary32 _ _ hxyz_q) in
+    (fbxyz, hxyz)
+

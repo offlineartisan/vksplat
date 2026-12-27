@@ -1,0 +1,151 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Binary32 specialization of IEEE-754 square-root monotonicity and deferred-sqrt
+-- minimum equivalence, reusing `Rattle.dsp_core.specs.Lemmas.SqrtMono.sqrt_val_mono`.
+
+from Rattle.dsp_core.specs.Lemmas.SqrtMono use fmin, min_list, sqrt_val_mono
+from Rattle.vksplat_base.specs use min_sqrt32_list
+use RattleFloats.Ieee as F
+from RattleFloats.Ieee use Float, binary32
+from RattleFloats.Proofs.Bounds use T_of_true, true_of_T
+from RattleFloats.Proofs.Compare use le_iff, lt_iff
+from RattleFloats.Proofs.FloatOps use InRange
+from RattleFloats.Support.Numbers use T
+from RattleFloats.Value use IsFinite, root_to_round, val
+from RattleGenerated.Prelude use ⊤
+from reals.Rational.Rat use ℚ, 𝟘, ◌<◌, ◌≤◌
+from reals.Rational.RatLaws use total, ℚ_algebra, ≤_antisymm, ≤_dec
+from reals.Solver.Order use ≤_of_≡
+from std.Bool use cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Path use refl, subst₂, sym, ◌∙◌, ◌≡◌
+
+-- Valid non-negative binary32 squared distance whose square root is in binary32 range.
+abbrev pub ValidSq32 : Float → Type 0
+ValidSq32 x = IsFinite x × (𝟘 ≤ val x) × InRange binary32 (root_to_round (val x))
+
+abbrev pub AllValidSq32 : List Float → Type 0
+AllValidSq32 [] = ⊤
+AllValidSq32 (x ∷ xs) = ValidSq32 x × AllValidSq32 xs
+
+-- Binary32 `le` monotonicity of `sqrt`, delegating to `dsp_core`'s format-generic `sqrt_val_mono`.
+pub sqrt32_mono_le : (a b : Float)
+    → IsFinite a → IsFinite b
+    → 𝟘 ≤ val a → val a ≤ val b
+    → InRange binary32 (root_to_round (val a))
+    → InRange binary32 (root_to_round (val b))
+    → T (F.le (F.sqrt binary32 a) (F.sqrt binary32 b))
+sqrt32_mono_le a b fa fb nna le_ab ra rb =
+    let (fsa, fsb, v_le) = sqrt_val_mono binary32 a b fa fb nna le_ab ra rb in
+    (le_iff (F.sqrt binary32 a) (F.sqrt binary32 b) fsa fsb).1 v_le
+
+-- Contrapositive: strict `<` after binary32 `sqrt` implies strict `<` on squared distances.
+pub sqrt32_lt_implies_lt : (a b : Float)
+    → IsFinite a → IsFinite b
+    → 𝟘 ≤ val a → 𝟘 ≤ val b
+    → InRange binary32 (root_to_round (val a))
+    → InRange binary32 (root_to_round (val b))
+    → T (F.lt (F.sqrt binary32 a) (F.sqrt binary32 b))
+    → T (F.lt a b)
+sqrt32_lt_implies_lt a b fa fb nna nnb ra rb hlt =
+    elim (≤_dec (val b) (val a)) [
+      | inl ge ↦
+          let (fsb, fsa, v_le) = sqrt_val_mono binary32 b a fb fa nnb ge rb ra in
+          let v_lt = (lt_iff (F.sqrt binary32 a) (F.sqrt binary32 b) fsa fsb).0 hlt in
+          absurd (v_lt v_le)
+      | inr lt_ab ↦ (lt_iff a b fa fb).1 lt_ab
+    ]
+
+lt_false_of_le_32 : (a b : Float) → IsFinite a → IsFinite b → val a ≤ val b → F.lt b a ≡ false
+lt_false_of_le_32 a b fa fb le_ab =
+    elim (F.lt b a) as (λ t. (F.lt b a ≡ t) → F.lt b a ≡ false) [
+      | false ↦ λ e. e
+      | true ↦ λ e. absurd ((lt_iff b a fb fa).0 (T_of_true _ e) le_ab)
+    ] refl
+
+fmin32_val_eq : (a b : Float) (va : ValidSq32 a) (vb : ValidSq32 b)
+    → ValidSq32 (fmin a b)
+      × (val (F.sqrt binary32 (fmin a b)) ≡ val (fmin (F.sqrt binary32 a) (F.sqrt binary32 b)))
+fmin32_val_eq a b (fa, nna, ra) (fb, nnb, rb) =
+    elim (≤_dec (val a) (val b)) [
+      | inl le_ab ↦
+          let not_lt_ba = lt_false_of_le_32 a b fa fb le_ab in
+          let (fsa, fsb, sle) = sqrt_val_mono binary32 a b fa fb nna le_ab ra rb in
+          let not_slt = lt_false_of_le_32 (F.sqrt binary32 a) (F.sqrt binary32 b) fsa fsb sle in
+          rw (not_lt_ba, not_slt) ((fa, nna, ra), refl)
+      | inr lt_ba ↦
+          let le_ba : val b ≤ val a = total _ _ lt_ba in
+          let lt_ba_t : F.lt b a ≡ true = true_of_T _ ((lt_iff b a fb fa).1 lt_ba) in
+          let (fsb, fsa, sle) = sqrt_val_mono binary32 b a fb fa nnb le_ba rb ra in
+          let eq_v : val (F.sqrt binary32 b) ≡ val (fmin (F.sqrt binary32 a) (F.sqrt binary32 b)) =
+            elim (F.lt (F.sqrt binary32 b) (F.sqrt binary32 a))
+              as (λ t. (F.lt (F.sqrt binary32 b) (F.sqrt binary32 a) ≡ t)
+                  → val (F.sqrt binary32 b) ≡ val (cond t (F.sqrt binary32 b) (F.sqrt binary32 a))) [
+              | true ↦ λ _. refl
+              | false ↦ λ e.
+                  let le_sa_sb : val (F.sqrt binary32 a) ≤ val (F.sqrt binary32 b) =
+                    elim (≤_dec (val (F.sqrt binary32 a)) (val (F.sqrt binary32 b))) [
+                      | inl ok ↦ ok
+                      | inr slt ↦
+                          let ht : F.lt (F.sqrt binary32 b) (F.sqrt binary32 a) ≡ true =
+                            true_of_T _ ((lt_iff _ _ fsb fsa).1 slt) in
+                          absurd (grind_qf only (e, ht))
+                    ] in
+                  ≤_antisymm _ _ sle le_sa_sb
+            ] refl in
+          rw lt_ba_t ((fb, nnb, rb), eq_v)
+    ]
+
+fmin32_cong_val : (a1 a2 b : Float)
+    → IsFinite a1 → IsFinite a2 → IsFinite b
+    → val a1 ≡ val a2
+    → IsFinite (fmin a2 b) × (val (fmin a1 b) ≡ val (fmin a2 b))
+fmin32_cong_val a1 a2 b fa1 fa2 fb heq =
+    elim (≤_dec (val b) (val a2)) [
+      | inl le_b_a2 ↦
+          elim (≤_dec (val a2) (val b)) [
+            | inl le_a2_b ↦
+                let same_b : val b ≡ val a2 = ≤_antisymm _ _ le_b_a2 le_a2_b in
+                let f2 : IsFinite (fmin a2 b) =
+                  elim (F.lt b a2) as (λ t. IsFinite (cond t b a2)) [ | true ↦ fb | false ↦ fa2 ] in
+                let v1 : val (fmin a1 b) ≡ val a2 =
+                  elim (F.lt b a1) as (λ t. val (cond t b a1) ≡ val a2) [ | true ↦ same_b | false ↦ heq ] in
+                let v2 : val (fmin a2 b) ≡ val a2 =
+                  elim (F.lt b a2) as (λ t. val (cond t b a2) ≡ val a2) [ | true ↦ same_b | false ↦ refl ] in
+                (f2, v1 ∙ sym v2)
+            | inr lt_b_a2 ↦
+                let lt_b_a1 : val b < val a1 = subst₂ ◌<◌ refl (sym heq) lt_b_a2 in
+                let t1 : F.lt b a1 ≡ true = true_of_T _ ((lt_iff b a1 fb fa1).1 lt_b_a1) in
+                let t2 : F.lt b a2 ≡ true = true_of_T _ ((lt_iff b a2 fb fa2).1 lt_b_a2) in
+                rw (t1, t2) (fb, refl)
+          ]
+      | inr lt_a2_b ↦
+          let le_a2_b = total _ _ lt_a2_b in
+          let le_a1_b : val a1 ≤ val b = subst₂ ◌≤◌ (sym heq) refl le_a2_b in
+          let f1 = lt_false_of_le_32 a1 b fa1 fb le_a1_b in
+          let f2 = lt_false_of_le_32 a2 b fa2 fb le_a2_b in
+          rw (f1, f2) (fa2, heq)
+    ]
+
+min_sqrt32_aux : (acc s_acc : Float) (xs : List Float)
+    → ValidSq32 acc
+    → IsFinite s_acc
+    → val (F.sqrt binary32 acc) ≡ val s_acc
+    → AllValidSq32 xs
+    → val (F.sqrt binary32 (min_list acc xs)) ≡ val (min_sqrt32_list s_acc xs)
+min_sqrt32_aux acc s_acc [] _ _ heq _ = heq
+min_sqrt32_aux acc s_acc (x ∷ xs) vacc fsacc heq (vx, vxs) =
+    let (v_next, e_step) = fmin32_val_eq acc x vacc vx in
+    let (fsa, _, _) = sqrt_val_mono binary32 acc acc vacc.0 vacc.0 vacc.1 (≤_of_≡ ℚ_algebra _ _ refl) vacc.2 vacc.2 in
+    let (fsx, _, _) = sqrt_val_mono binary32 x x vx.0 vx.0 vx.1 (≤_of_≡ ℚ_algebra _ _ refl) vx.2 vx.2 in
+    let (f_next, e_cong) = fmin32_cong_val (F.sqrt binary32 acc) s_acc (F.sqrt binary32 x) fsa fsacc fsx heq in
+    min_sqrt32_aux (fmin acc x) (fmin s_acc (F.sqrt binary32 x)) xs v_next f_next (e_step ∙ e_cong) vxs
+
+-- Sequence-level theorem for binary32: taking `sqrtf` once after `min_list` equals
+-- taking `min` of per-point `sqrtf` in exact rational value.
+pub min_sqrt32_val_eq_sqrt32_min_val : (x : Float) (xs : List Float)
+    → ValidSq32 x → AllValidSq32 xs
+    → val (F.sqrt binary32 (min_list x xs)) ≡ val (min_sqrt32_list (F.sqrt binary32 x) xs)
+min_sqrt32_val_eq_sqrt32_min_val x xs vx vxs =
+    let (fsx, _, _) = sqrt_val_mono binary32 x x vx.0 vx.0 vx.1 (≤_of_≡ ℚ_algebra _ _ refl) vx.2 vx.2 in
+    min_sqrt32_aux x (F.sqrt binary32 x) xs vx fsx refl vxs

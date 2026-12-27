@@ -1,0 +1,68 @@
+-- SPDX-License-Identifier: Apache-2.0
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements
+from Rattle.dsp_core.specs.Lanes use lane_f32
+from Rattle.dsp_core.specs.Lemmas.Canon use canon
+from Rattle.dsp_core.specs.Lemmas.SimdLanes use elem_lane_f32
+use Rattle.vksplat_base.crate.needs
+from Rattle.vksplat_base.specs use
+    dist2_3d_spec, dist2_tail, dist2_tail_snoc, dist3_spec, fmin, fmin_step_false, fmin_step_true,
+    min_sqrt32_list, min_sqrt32_list_snoc
+from RattleIeee.Float use canonicalize
+from native.List use elements, length-set
+from std.List use [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub ruleset default_tactic = (with_elements, auto, canon, elements, length-set)
+
+pub min_dist_base-min_base-preserved {𝓁} : needs.min_dist_base-min_base-preserved-goal {𝓁}
+min_dist_base-min_base-preserved known =
+    let i = known.min_base.i in
+    let px = known.args.px.now in
+    let py = known.args.py.now in
+    let pz = known.args.pz.now in
+    let qx = known.args.qx in
+    let qy = known.args.qy in
+    let qz = known.args.qz in
+    let p0 = dist3_spec (lane_f32 px 0) (lane_f32 py 0) (lane_f32 pz 0) qx qy qz in
+    let prev = known.min_base.invariant.2 in
+    let m = i - 1 in
+    let hi1 : known.i.result - 1 ≡ suc m = omega in
+    let hidx : 1 + m ≡ i = omega in
+    let epx = elem_lane_f32 px i i known.element-px-2.value refl known.element-px-2.is in
+    let epy = elem_lane_f32 py i i known.element-py-2.value refl known.element-py-2.is in
+    let epz = elem_lane_f32 pz i i known.element-pz-2.value refl known.element-pz-2.is in
+    let hd : canonicalize known.dist3_f32_scalar-d.result
+             ≡ dist3_spec (lane_f32 px i) (lane_f32 py i) (lane_f32 pz i) qx qy qz =
+        grind_qf only (known.dist3_f32_scalar-d.ensures.value, epx, epy, epz) in
+    let acc = min_sqrt32_list p0 (dist2_tail px py pz qx qy qz 1 m) in
+    let d_spec = dist3_spec (lane_f32 px i) (lane_f32 py i) (lane_f32 pz i) qx qy qz in
+    let htail : dist2_tail px py pz qx qy qz 1 (known.i.result - 1)
+                ≡ dist2_tail px py pz qx qy qz 1 m
+                  ++ [ dist2_3d_spec (lane_f32 px i) (lane_f32 py i) (lane_f32 pz i) qx qy qz ] =
+        ap (dist2_tail px py pz qx qy qz 1) hi1
+        ∙ dist2_tail_snoc px py pz qx qy qz 1 m
+        ∙ ap (λ idx. dist2_tail px py pz qx qy qz 1 m
+            ++ [ dist2_3d_spec (lane_f32 px idx) (lane_f32 py idx) (lane_f32 pz idx) qx qy qz ]) hidx in
+    let hspec : min_sqrt32_list p0 (dist2_tail px py pz qx qy qz 1 (known.i.result - 1))
+                ≡ fmin acc d_spec =
+        ap (min_sqrt32_list p0) htail
+        ∙ min_sqrt32_list_snoc p0 (dist2_tail px py pz qx qy qz 1 m)
+            (dist2_3d_spec (lane_f32 px i) (lane_f32 py i) (lane_f32 pz i) qx qy qz) in
+    ( omega
+    , omega
+    , elim known.if-d-best.branch [
+        | inl lt_way ↦
+            ap canonicalize lt_way.best-is
+            ∙ fmin_step_true known.dist3_f32_scalar-d.result known.min_base.best acc d_spec prev hd lt_way.if-d-best.is
+            ∙ ap canonicalize (sym hspec)
+        | inr ge_way ↦
+            ap canonicalize ge_way.best-is
+            ∙ fmin_step_false known.dist3_f32_scalar-d.result known.min_base.best acc d_spec prev hd ge_way.if-d-best.is
+            ∙ ap canonicalize (sym hspec)
+      ]
+    )

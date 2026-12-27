@@ -1,0 +1,34 @@
+-- SPDX-License-Identifier: Apache-2.0
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.vksplat_base.crate.given use dist3_batch_base-given, min_dist_base-given
+from Rattle.vksplat_base.specs use
+    canonicalize, clane_f32, dist2_tail, dist3_spec, lane_f32, min_sqrt32_list
+from native.List use length
+from std.Path use ◌≡◌
+
+abbrev pub dist3_batch_base {𝓁} : dist3_batch_base-given {𝓁, _}
+dist3_batch_base = record {
+  d3_base = λ now.
+      (now.i ≤ now.n)
+      × (length now.out.old ≡ now.n)
+      × ((k : ℕ) → k < now.i →
+          clane_f32 now.out.old k ≡ dist3_spec
+              (lane_f32 now.px.now k) (lane_f32 now.py.now k) (lane_f32 now.pz.now k)
+              now.qx now.qy now.qz);
+  d3_base-measure = λ now. now.n - now.i;
+}
+
+abbrev pub min_dist_base {𝓁} : min_dist_base-given {𝓁, _}
+min_dist_base = record {
+  min_base = λ now.
+      (1 ≤ now.i)
+      × (now.i ≤ now.n)
+      × (canonicalize now.best ≡ canonicalize (
+          min_sqrt32_list
+              (dist3_spec (lane_f32 now.px.now 0) (lane_f32 now.py.now 0) (lane_f32 now.pz.now 0) now.qx now.qy now.qz)
+              (dist2_tail now.px.now now.py.now now.pz.now now.qx now.qy now.qz 1 (now.i - 1))));
+  min_base-measure = λ now. now.n - now.i;
+}
